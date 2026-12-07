@@ -4,9 +4,12 @@ import fcntl
 import copy
 import json
 import os
+import re
+import stat
 import sys
 import tempfile
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 import gi
@@ -102,13 +105,48 @@ def merge_profile_intents(base, desired, latest):
 
 
 RULE_FIELD_TYPES = {"start": int, "stop": int, "enabled": bool, "matchPowerSaver": bool}
+TRANSFER_FORMAT = "cinnabat-profiles"
+TRANSFER_FIELDS = ("name", *RULE_FIELD_TYPES)
+MAX_TRANSFER_BYTES = 1024 * 1024
+BLANK_TRANSFER_NAME = re.compile(r"[\s\ufeff]*")
 
 
-def set_active(profile_id, confirmed_rule=None):
+@contextmanager
+def locked_profiles():
     directory = config_dir()
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (directory / "profiles.lock").open("a", encoding="ascii") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield directory / "profiles.json"
+
+
+def json_bytes(data):
+    return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
+def replace_file(path, contents):
+    temp_name = None
+    try:
+        with tempfile.NamedTemporaryFile("wb", dir=path.parent,
+                                         prefix=".profiles-", delete=False) as stream:
+            temp_name = stream.name
+            stream.write(contents)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_name, path)
+        temp_name = None
+        dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        if temp_name is not None:
+            Path(temp_name).unlink(missing_ok=True)
+
+
+def set_active(profile_id, confirmed_rule=None):
+    with locked_profiles() as path:
         state = read_state()
         if profile_id:
             profile = next((p for p in state["profiles"] if p["id"] == profile_id), None)
@@ -124,28 +162,89 @@ def set_active(profile_id, confirmed_rule=None):
             if state["activeId"] == profile_id:
                 return
         state["activeId"] = profile_id or None
-        # Reuse the already-held lock and replace atomically so concurrent
-        # settings writes cannot leave a partial JSON document.
-        tmp_name = None
+        replace_file(path, json_bytes(state))
+
+
+def unique_json_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Die JSON-Datei enthält doppelte Feldnamen.")
+    return result
+
+
+def read_transfer(path):
+    # Nonblocking open lets us reject a FIFO without waiting for a writer.
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("Wähle eine reguläre JSON-Datei.")
+        contents = stream.read(MAX_TRANSFER_BYTES + 1)
+    if len(contents) > MAX_TRANSFER_BYTES:
+        raise ValueError("Die JSON-Datei darf höchstens 1 MiB groß sein.")
+    try:
+        data = json.loads(contents.decode("utf-8"), object_pairs_hook=unique_json_object)
+    except (UnicodeError, json.JSONDecodeError, RecursionError) as error:
+        raise ValueError("Die Datei enthält kein gültiges UTF-8-JSON.") from error
+    if (not isinstance(data, dict) or data.keys() != {"format", "version", "profiles"}
+            or data["format"] != TRANSFER_FORMAT
+            or type(data["version"]) is not int or data["version"] != 1
+            or not isinstance(data["profiles"], list)):
+        raise ValueError("Die Datei hat kein unterstütztes Cinnabat-Profilformat.")
+
+    for number, profile in enumerate(data["profiles"], start=1):
+        if (not isinstance(profile, dict) or profile.keys() != set(TRANSFER_FIELDS)
+                or not valid_profile(dict(profile, id=""))
+                or any(type(profile[key]) is not field_type
+                       for key, field_type in RULE_FIELD_TYPES.items())
+                or "\0" in profile["name"] or BLANK_TRANSFER_NAME.fullmatch(profile["name"])):
+            raise ValueError(f"Profil {number} enthält ungültige Einstellungen.")
         try:
-            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=directory,
-                                             prefix=".profiles-", delete=False) as stream:
-                tmp_name = stream.name
-                os.fchmod(stream.fileno(), 0o600)
-                json.dump(state, stream, ensure_ascii=False, indent=2)
-                stream.write("\n")
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(tmp_name, directory / "profiles.json")
-            tmp_name = None
-            dir_fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
-        finally:
-            if tmp_name and os.path.exists(tmp_name):
-                os.unlink(tmp_name)
+            profile["name"].encode("utf-8")
+        except UnicodeError as error:
+            raise ValueError(f"Profil {number} enthält einen ungültigen Namen.") from error
+        profile["name"] = profile["name"].strip()
+    return data["profiles"]
+
+
+def import_profiles(path):
+    profiles = read_transfer(path)
+    if not profiles:
+        return []
+    with locked_profiles() as store_path:
+        state = read_state()
+        used_ids = {profile["id"] for profile in state["profiles"]}
+        for profile in profiles:
+            profile_id = str(uuid.uuid4())
+            while profile_id in used_ids:
+                profile_id = str(uuid.uuid4())
+            used_ids.add(profile_id)
+            profile["id"] = profile_id
+        state["profiles"].extend(profiles)
+        replace_file(store_path, json_bytes(state))
+    return profiles
+
+
+def export_profiles(path):
+    # Replacing the lock would split concurrent writers across two lock files.
+    protected = ("profiles.json", "profiles.lock", "threshold-state.json")
+    target = path.parent.resolve() / path.name
+    if any(target == (config_dir() / name).resolve() for name in protected):
+        raise ValueError("Wähle eine separate Datei für den Profilexport.")
+    try:
+        mode = target.lstat().st_mode
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISREG(mode):
+            raise ValueError("Wähle eine reguläre Datei für den Profilexport.")
+
+    profiles = [{key: profile[key] for key in TRANSFER_FIELDS}
+                for profile in read_state()["profiles"]]
+    contents = json_bytes({"format": TRANSFER_FORMAT, "version": 1, "profiles": profiles})
+    if len(contents) > MAX_TRANSFER_BYTES:
+        raise ValueError("Die Profile überschreiten die Exportgrenze von 1 MiB.")
+    replace_file(target, contents)
+    return len(profiles)
 
 
 class SettingsWindow(Gtk.Window):
@@ -255,6 +354,69 @@ class SettingsWindow(Gtk.Window):
         right_scroller.add(right)
         content.pack_start(right_scroller, True, True, 0)
 
+        transfer_actions = Gtk.Box(spacing=8)
+        root.pack_start(transfer_actions, False, False, 0)
+        import_button = Gtk.Button.new_with_label("Profile importieren…")
+        import_button.set_tooltip_text("Fügt Profile aus einer JSON-Datei hinzu. Die aktuelle Laderegel bleibt bestehen.")
+        import_button.connect("clicked", self._transfer_profiles, Gtk.FileChooserAction.OPEN)
+        transfer_actions.pack_start(import_button, False, False, 0)
+        export_button = Gtk.Button.new_with_label("Profile exportieren…")
+        export_button.set_tooltip_text("Speichert die Ladeprofile als portable JSON-Datei.")
+        export_button.connect("clicked", self._transfer_profiles, Gtk.FileChooserAction.SAVE)
+        transfer_actions.pack_start(export_button, False, False, 0)
+        self.transfer_message = Gtk.Label()
+        self.transfer_message.set_xalign(0)
+        self.transfer_message.set_line_wrap(True)
+        root.pack_start(self.transfer_message, False, False, 0)
+
+    def _transfer_profiles(self, _button, action):
+        exporting = action == Gtk.FileChooserAction.SAVE
+        verb = "Exportieren" if exporting else "Importieren"
+        dialog = Gtk.FileChooserDialog(
+            title="Ladeprofile exportieren" if exporting else "Ladeprofile importieren",
+            transient_for=self, action=action, modal=True,
+        )
+        dialog.add_button("Abbrechen", Gtk.ResponseType.CANCEL)
+        dialog.add_button(verb, Gtk.ResponseType.ACCEPT)
+        dialog.set_default_response(Gtk.ResponseType.ACCEPT)
+        file_filter = Gtk.FileFilter()
+        file_filter.set_name("JSON-Dateien")
+        file_filter.add_pattern("*.[jJ][sS][oO][nN]")
+        dialog.add_filter(file_filter)
+        if exporting:
+            dialog.set_current_name("cinnabat-profile.json")
+            dialog.set_do_overwrite_confirmation(True)
+        try:
+            filename = dialog.get_filename() if dialog.run() == Gtk.ResponseType.ACCEPT else None
+        finally:
+            dialog.destroy()
+        if filename is None:
+            return
+
+        try:
+            if exporting:
+                count = export_profiles(Path(filename))
+                message = "Ein Profil exportiert." if count == 1 else f"{count} Profile exportiert."
+            else:
+                imported = import_profiles(Path(filename))
+                count = len(imported)
+                if imported:
+                    self.state["profiles"].extend(imported)
+                    self._base_state["profiles"].extend(copy.deepcopy(imported))
+                    self._refresh_list()
+                    if self.current_id is None:
+                        self.select_profile(imported[0]["id"])
+                    self.delete_button.set_sensitive(len(self.state["profiles"]) > 1)
+                if count == 0:
+                    message = "Die Datei enthält keine Profile."
+                elif count == 1:
+                    message = "Ein Profil hinzugefügt. Die aktuelle Laderegel bleibt bestehen."
+                else:
+                    message = f"{count} Profile hinzugefügt. Die aktuelle Laderegel bleibt bestehen."
+        except (OSError, ValueError, RuntimeError) as error:
+            message = f"{verb} fehlgeschlagen: {error}"
+        self.transfer_message.set_text(message)
+
     @staticmethod
     def _field(title, widget, detail=None):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
@@ -318,31 +480,9 @@ class SettingsWindow(Gtk.Window):
 
     def _persist(self):
         # Always merge against the latest state while holding the shared lock.
-        directory = config_dir()
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with (directory / "profiles.lock").open("a", encoding="ascii") as lock:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-            latest = read_state()
-            latest = merge_profile_intents(self._base_state, self.state, latest)
-            temp_name = None
-            try:
-                with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=directory,
-                                                 prefix=".profiles-", delete=False) as stream:
-                    temp_name = stream.name
-                    os.fchmod(stream.fileno(), 0o600)
-                    json.dump(latest, stream, ensure_ascii=False, indent=2)
-                    stream.write("\n")
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.replace(temp_name, directory / "profiles.json")
-                dir_fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-                try:
-                    os.fsync(dir_fd)
-                finally:
-                    os.close(dir_fd)
-            finally:
-                if temp_name and os.path.exists(temp_name):
-                    os.unlink(temp_name)
+        with locked_profiles() as path:
+            latest = merge_profile_intents(self._base_state, self.state, read_state())
+            replace_file(path, json_bytes(latest))
             self.state = latest
             self._base_state = copy.deepcopy(latest)
 

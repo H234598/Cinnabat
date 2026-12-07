@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 APPLET = Path(__file__).parents[1] / "applet" / "cinnabat@H234598"
@@ -17,7 +18,8 @@ SPEC.loader.exec_module(SETTINGS_MODULE)
 
 class ProfileStoreTests(unittest.TestCase):
     def setUp(self):
-        scratch = Path(__file__).parents[2] / ".hive" / "tmp" / "cinnabat-native" / "profiles-tests"
+        default_scratch = Path(__file__).parents[2] / ".hive" / "tmp" / "cinnabat-native" / "profiles-tests"
+        scratch = Path(os.environ.get("CINNABAT_TEST_TMPDIR", default_scratch))
         scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
         path = Path(tempfile.mkdtemp(prefix="run-", dir=scratch))
         self.addCleanup(lambda: __import__("shutil").rmtree(path))
@@ -150,6 +152,99 @@ class ProfileStoreTests(unittest.TestCase):
 
         self.assertEqual(latest["profiles"][0]["start"], 40)
         self.assertEqual(latest["profiles"][0]["stop"], 60)
+
+    def transfer_file(self, profiles):
+        path = self.temp_path / "transfer.json"
+        path.write_text(json.dumps({"format": "cinnabat-profiles", "version": 1, "profiles": profiles}),
+                        encoding="utf-8")
+        return path
+
+    def test_round_trip_appends_copies_without_changing_active_rule_or_journal(self):
+        self.assertEqual(self.run_writer("standard", STANDARD_RULE).returncode, 0)
+        path = self.temp_path / "backup.json"
+        store = self.temp_path / "cinnabat"
+        journal = store / "threshold-state.json"
+        journal.write_text('{"device":"local-only"}', encoding="utf-8")
+        before = self.state()
+        before["profiles"][0]["name"] = "Prüfprofil"
+        (store / "profiles.json").write_text(json.dumps(before), encoding="utf-8")
+        with patch.dict(os.environ, self.env):
+            self.assertEqual(SETTINGS_MODULE.export_profiles(path), 1)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {
+                "format": "cinnabat-profiles", "version": 1,
+                "profiles": [{"name": "Prüfprofil", **STANDARD_RULE}],
+            })
+            first = SETTINGS_MODULE.import_profiles(path)
+            second = SETTINGS_MODULE.import_profiles(path)
+        after = self.state()
+        self.assertEqual(after["activeId"], "standard")
+        self.assertEqual(after["profiles"], before["profiles"] + first + second)
+        self.assertEqual(len({profile["id"] for profile in after["profiles"]}), 3)
+        for profile in first + second:
+            self.assertEqual({key: value for key, value in profile.items() if key != "id"},
+                             {"name": "Prüfprofil", **STANDARD_RULE})
+        self.assertEqual(journal.read_text(encoding="utf-8"), '{"device":"local-only"}')
+
+    def test_rejects_entire_file_if_any_profile_is_invalid(self):
+        self.assertEqual(self.run_writer("standard", STANDARD_RULE).returncode, 0)
+        store = self.temp_path / "cinnabat" / "profiles.json"
+        before = store.read_bytes()
+        valid = {"name": "Reise", **STANDARD_RULE}
+        invalid = [
+            dict(valid, start=80), dict(valid, start=True), dict(valid, stop=101),
+            dict(valid, enabled=1), dict(valid, matchPowerSaver="true"),
+            dict(valid, name="\ufeff \ufeff"), dict(valid, name="bad\0name"),
+            dict(valid, name="\ud800"), dict(valid, id="standard"),
+        ]
+        with patch.dict(os.environ, self.env):
+            for profile in invalid:
+                with self.subTest(profile=profile), self.assertRaises(ValueError):
+                    SETTINGS_MODULE.import_profiles(self.transfer_file([valid, profile]))
+            path = self.transfer_file([valid])
+            for contents in (
+                path.read_bytes().replace(b'"version": 1', b'"version": true'),
+                path.read_bytes().replace(b'"version": 1', b'"version": 2'),
+                path.read_bytes().replace(b'"version": 1', b'"version": 2, "version": 1'),
+                b'{"activeId":"standard","profiles":[],"version":1}',
+                b'\xff',
+                b' ' * (SETTINGS_MODULE.MAX_TRANSFER_BYTES + 1),
+            ):
+                path.write_bytes(contents)
+                with self.subTest(contents=contents[:100]), self.assertRaises(ValueError):
+                    SETTINGS_MODULE.import_profiles(path)
+        self.assertEqual(store.read_bytes(), before)
+
+    def test_empty_import_and_failed_atomic_replacement_leave_files_intact(self):
+        self.assertEqual(self.run_writer("standard", STANDARD_RULE).returncode, 0)
+        directory = self.temp_path / "cinnabat"
+        store = directory / "profiles.json"
+        original = store.read_bytes()
+        export = self.temp_path / "backup.json"
+        export.write_bytes(b"old backup")
+        with patch.dict(os.environ, self.env):
+            self.assertEqual(SETTINGS_MODULE.import_profiles(self.transfer_file([])), [])
+            with patch.object(SETTINGS_MODULE.os, "replace", side_effect=OSError("test failure")):
+                with self.assertRaises(OSError):
+                    SETTINGS_MODULE.import_profiles(self.transfer_file([{"name": "Reise", **STANDARD_RULE}]))
+                with self.assertRaises(OSError):
+                    SETTINGS_MODULE.export_profiles(export)
+        self.assertEqual(store.read_bytes(), original)
+        self.assertEqual(export.read_bytes(), b"old backup")
+        self.assertEqual(list(self.temp_path.rglob(".profiles-*")), [])
+
+    def test_file_picker_paths_cannot_replace_live_files_or_import_a_fifo(self):
+        self.assertEqual(self.run_writer("standard", STANDARD_RULE).returncode, 0)
+        store = self.temp_path / "cinnabat"
+        alias = self.temp_path / "alias"
+        alias.symlink_to(store, target_is_directory=True)
+        fifo = self.temp_path / "fifo.json"
+        os.mkfifo(fifo)
+        with patch.dict(os.environ, self.env):
+            for filename in ("profiles.json", "profiles.lock", "threshold-state.json"):
+                with self.subTest(filename=filename), self.assertRaises(ValueError):
+                    SETTINGS_MODULE.export_profiles(alias / filename)
+            with self.assertRaises(ValueError):
+                SETTINGS_MODULE.import_profiles(fifo)
 
 
 if __name__ == "__main__":

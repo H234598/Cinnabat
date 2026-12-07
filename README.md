@@ -74,6 +74,12 @@ Open **Einstellungen** (Settings) from the panel menu. Add a profile, give it a 
 
 Use Cinnabat as the sole charge-limit manager for the battery. The menu marks the selected profile after its rule has been confirmed. If the hardware changed successfully but the selection could not be saved, the panel shows the observed limits and the storage error. If Cinnabat detects that thresholds changed externally while it was managing them, it reports the conflict. Thresholds can outlive the applet process or a reboot, depending on the driver and firmware. Select **System Default** and confirm restoration before removing the applet or helper.
 
+### Transfer profiles
+
+In the settings window, **Profile exportieren…** saves the stored charging profiles to a portable JSON file. The file contains profile names, thresholds, and the two rule switches.
+
+On the receiving system, choose **Profile importieren…** and open that file. Cinnabat validates the entire file before adding profiles. Each import adds new copies, even when a profile already has the same name. The existing profiles and current charging rule stay in place. To apply an imported profile, select it separately in the panel menu.
+
 ## Compatibility
 
 - UPower provides charge state and battery health when those properties are available.
