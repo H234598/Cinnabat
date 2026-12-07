@@ -135,11 +135,14 @@ def replace_file(path, contents):
             os.fsync(stream.fileno())
         os.replace(temp_name, path)
         temp_name = None
-        dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+            dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError as error:
+            return f"Die Datei wurde geschrieben. Dauerhafte Speicherung konnte nicht bestätigt werden: {error}"
     finally:
         if temp_name is not None:
             Path(temp_name).unlink(missing_ok=True)
@@ -162,7 +165,9 @@ def set_active(profile_id, confirmed_rule=None):
             if state["activeId"] == profile_id:
                 return
         state["activeId"] = profile_id or None
-        replace_file(path, json_bytes(state))
+        warning = replace_file(path, json_bytes(state))
+        if warning:
+            print(warning, file=sys.stderr)
 
 
 def unique_json_object(pairs):
@@ -209,7 +214,7 @@ def read_transfer(path):
 def import_profiles(path):
     profiles = read_transfer(path)
     if not profiles:
-        return []
+        return [], None
     with locked_profiles() as store_path:
         state = read_state()
         used_ids = {profile["id"] for profile in state["profiles"]}
@@ -220,8 +225,8 @@ def import_profiles(path):
             used_ids.add(profile_id)
             profile["id"] = profile_id
         state["profiles"].extend(profiles)
-        replace_file(store_path, json_bytes(state))
-    return profiles
+        warning = replace_file(store_path, json_bytes(state))
+    return profiles, warning
 
 
 def export_profiles(path):
@@ -243,8 +248,8 @@ def export_profiles(path):
     contents = json_bytes({"format": TRANSFER_FORMAT, "version": 1, "profiles": profiles})
     if len(contents) > MAX_TRANSFER_BYTES:
         raise ValueError("Die Profile überschreiten die Exportgrenze von 1 MiB.")
-    replace_file(target, contents)
-    return len(profiles)
+    warning = replace_file(target, contents)
+    return len(profiles), warning
 
 
 class SettingsWindow(Gtk.Window):
@@ -395,10 +400,10 @@ class SettingsWindow(Gtk.Window):
 
         try:
             if exporting:
-                count = export_profiles(Path(filename))
+                count, warning = export_profiles(Path(filename))
                 message = "Ein Profil exportiert." if count == 1 else f"{count} Profile exportiert."
             else:
-                imported = import_profiles(Path(filename))
+                imported, warning = import_profiles(Path(filename))
                 count = len(imported)
                 if imported:
                     self.state["profiles"].extend(imported)
@@ -413,6 +418,8 @@ class SettingsWindow(Gtk.Window):
                     message = "Ein Profil hinzugefügt. Die aktuelle Laderegel bleibt bestehen."
                 else:
                     message = f"{count} Profile hinzugefügt. Die aktuelle Laderegel bleibt bestehen."
+            if warning:
+                message += "\n" + warning
         except (OSError, ValueError, RuntimeError) as error:
             message = f"{verb} fehlgeschlagen: {error}"
         self.transfer_message.set_text(message)
@@ -482,9 +489,10 @@ class SettingsWindow(Gtk.Window):
         # Always merge against the latest state while holding the shared lock.
         with locked_profiles() as path:
             latest = merge_profile_intents(self._base_state, self.state, read_state())
-            replace_file(path, json_bytes(latest))
+            warning = replace_file(path, json_bytes(latest))
             self.state = latest
             self._base_state = copy.deepcopy(latest)
+            return warning
 
     def _report_save_error(self, error):
         if isinstance(error, ProfileConflict):
@@ -526,9 +534,9 @@ class SettingsWindow(Gtk.Window):
                        enabled=self.enabled_switch.get_active(),
                        matchPowerSaver=self.match_switch.get_active())
         try:
-            self._persist()
+            warning = self._persist()
             self._refresh_list()
-            self.message.set_text("Gespeichert.")
+            self.message.set_text(warning or "Gespeichert.")
         except (OSError, ValueError) as error:
             self._report_save_error(error)
 
@@ -537,9 +545,11 @@ class SettingsWindow(Gtk.Window):
                    "stop": 80, "enabled": True, "matchPowerSaver": False}
         self.state["profiles"].append(profile)
         try:
-            self._persist()
+            warning = self._persist()
             self._refresh_list()
             self.select_profile(profile["id"])
+            if warning:
+                self.message.set_text(warning)
         except (OSError, ValueError) as error:
             self._report_save_error(error)
 
@@ -551,10 +561,12 @@ class SettingsWindow(Gtk.Window):
         if self.state["activeId"] == old_id:
             self.state["activeId"] = None
         try:
-            self._persist()
+            warning = self._persist()
             self.current_id = None
             self._refresh_list()
             self.select_profile(self.state["profiles"][0]["id"])
+            if warning:
+                self.message.set_text(warning)
         except (OSError, ValueError) as error:
             self._report_save_error(error)
 

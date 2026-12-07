@@ -1,6 +1,7 @@
 import json
 import importlib.util
 import os
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -169,13 +170,15 @@ class ProfileStoreTests(unittest.TestCase):
         before["profiles"][0]["name"] = "Prüfprofil"
         (store / "profiles.json").write_text(json.dumps(before), encoding="utf-8")
         with patch.dict(os.environ, self.env):
-            self.assertEqual(SETTINGS_MODULE.export_profiles(path), 1)
+            self.assertEqual(SETTINGS_MODULE.export_profiles(path), (1, None))
             self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {
                 "format": "cinnabat-profiles", "version": 1,
                 "profiles": [{"name": "Prüfprofil", **STANDARD_RULE}],
             })
-            first = SETTINGS_MODULE.import_profiles(path)
-            second = SETTINGS_MODULE.import_profiles(path)
+            first, first_warning = SETTINGS_MODULE.import_profiles(path)
+            second, second_warning = SETTINGS_MODULE.import_profiles(path)
+        self.assertIsNone(first_warning)
+        self.assertIsNone(second_warning)
         after = self.state()
         self.assertEqual(after["activeId"], "standard")
         self.assertEqual(after["profiles"], before["profiles"] + first + second)
@@ -222,7 +225,7 @@ class ProfileStoreTests(unittest.TestCase):
         export = self.temp_path / "backup.json"
         export.write_bytes(b"old backup")
         with patch.dict(os.environ, self.env):
-            self.assertEqual(SETTINGS_MODULE.import_profiles(self.transfer_file([])), [])
+            self.assertEqual(SETTINGS_MODULE.import_profiles(self.transfer_file([])), ([], None))
             with patch.object(SETTINGS_MODULE.os, "replace", side_effect=OSError("test failure")):
                 with self.assertRaises(OSError):
                     SETTINGS_MODULE.import_profiles(self.transfer_file([{"name": "Reise", **STANDARD_RULE}]))
@@ -231,6 +234,29 @@ class ProfileStoreTests(unittest.TestCase):
         self.assertEqual(store.read_bytes(), original)
         self.assertEqual(export.read_bytes(), b"old backup")
         self.assertEqual(list(self.temp_path.rglob(".profiles-*")), [])
+
+    def test_directory_sync_failure_reports_visible_import_and_export(self):
+        self.assertEqual(self.run_writer("standard", STANDARD_RULE).returncode, 0)
+        source = self.transfer_file([{"name": "Reise", **STANDARD_RULE}])
+        target = self.temp_path / "backup.json"
+        fsync = os.fsync
+
+        def fail_directory_sync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError("directory sync failed")
+            fsync(fd)
+
+        with patch.dict(os.environ, self.env):
+            with patch.object(SETTINGS_MODULE.os, "fsync", side_effect=fail_directory_sync):
+                imported, import_warning = SETTINGS_MODULE.import_profiles(source)
+                count, export_warning = SETTINGS_MODULE.export_profiles(target)
+        self.assertIn("Dauerhafte Speicherung konnte nicht bestätigt werden", import_warning)
+        self.assertIn("Dauerhafte Speicherung konnte nicht bestätigt werden", export_warning)
+        self.assertEqual(self.state()["activeId"], "standard")
+        self.assertEqual(self.state()["profiles"][1:], imported)
+        self.assertEqual(count, 2)
+        self.assertEqual([profile["name"] for profile in SETTINGS_MODULE.read_transfer(target)],
+                         ["Standard", "Reise"])
 
     def test_file_picker_paths_cannot_replace_live_files_or_import_a_fifo(self):
         self.assertEqual(self.run_writer("standard", STANDARD_RULE).returncode, 0)
