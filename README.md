@@ -25,7 +25,22 @@ For custom thresholds, download the optional helper RPM from the same release, v
 sudo dnf install ./cinnabat-helper-0.1.0-1.fc45.noarch.rpm
 ```
 
+### Upgrade the Fedora RPMs
+
+Before upgrading, select **System Default**, verify that system control has resumed, and remove Cinnabat from the panel. Download the new applet RPM and its checksum list from the release. If the optional helper is installed, also download the matching helper RPM. Verify the downloads with the release's checksum list.
+
+Upgrade both packages in a single transaction if you use the helper. Set `applet_rpm` and `helper_rpm` to the paths of the downloaded files.
+
+```sh
+sudo dnf upgrade "${applet_rpm:?Set the path to the downloaded applet RPM}" \
+  "${helper_rpm:?Set the path to the matching helper RPM}"
+```
+
+If you use the applet alone, pass only its RPM. After the upgrade, add Cinnabat to the panel again to load the updated version.
+
 ### Manual installation
+
+If you are switching from the Fedora RPM, first select **System Default**, verify that system control has resumed, and remove Cinnabat from the panel. Uninstall the applet RPM with `sudo dnf remove cinnabat`. This also removes the optional helper RPM and its PolicyKit action if installed.
 
 From the root of a checked-out copy of this repository, copy the applet to your user data directory.
 
@@ -107,10 +122,15 @@ For a manual installation, remove the files you installed.
 ```sh
 applets_dir="${XDG_DATA_HOME:-$HOME/.local/share}/cinnamon/applets"
 rm -r -- "$applets_dir/cinnabat@H234598"
+```
+
+If you installed the optional helper manually, also remove its files.
+
+```sh
 sudo rm -f -- /usr/share/polkit-1/actions/org.cinnabat.set-thresholds.policy /usr/local/libexec/cinnabat-thresholds
 ```
 
-The last command applies if you installed the optional helper manually. The profiles are kept under `${XDG_CONFIG_HOME:-$HOME/.config}/cinnabat` so they can be used after reinstalling.
+The profiles are kept under `${XDG_CONFIG_HOME:-$HOME/.config}/cinnabat` so they can be used after reinstalling.
 
 ## Rebuild the Fedora RPMs
 
