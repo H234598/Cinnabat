@@ -1,0 +1,99 @@
+import importlib.machinery
+import importlib.util
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+path = Path(__file__).resolve().parents[1] / "backend" / "cinnabat-thresholds"
+loader = importlib.machinery.SourceFileLoader("thresholds", str(path))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+thresholds = importlib.util.module_from_spec(spec)
+loader.exec_module(thresholds)
+
+
+class TransactionTests(unittest.TestCase):
+    def setUp(self):
+        self.live = [20, 40]
+        self.steps = []
+
+    def read(self):
+        return tuple(self.live)
+
+    def write(self, index, value):
+        self.steps.append((index, value))
+        self.live[index] = value
+        self.assertLess(*self.live)
+
+    def test_raise_end_before_start(self):
+        self.assertEqual(thresholds.update_pair(self.read, self.write, (20, 40), (70, 80)), (70, 80))
+        self.assertEqual(self.steps, [(1, 80), (0, 70)])
+
+    def test_lower_start_before_end(self):
+        self.live = [70, 80]
+        thresholds.update_pair(self.read, self.write, (70, 80), (20, 40))
+        self.assertEqual(self.steps, [(0, 20), (1, 40)])
+
+    def test_refuse_external_change(self):
+        with self.assertRaisesRegex(thresholds.ThresholdError, "changed externally"):
+            thresholds.update_pair(self.read, self.write, (21, 40), (70, 80))
+        self.assertEqual(self.steps, [])
+
+    def test_roll_back_mid_write_failure(self):
+        def fail_second(index, value):
+            if (index, value) == (0, 70):
+                raise OSError("test failure")
+            self.write(index, value)
+
+        with self.assertRaisesRegex(thresholds.ThresholdError, "Previous thresholds restored"):
+            thresholds.update_pair(self.read, fail_second, (20, 40), (70, 80))
+        self.assertEqual(self.live, [20, 40])
+        self.assertEqual(self.steps, [(1, 80), (1, 40)])
+
+    def test_report_rollback_failure(self):
+        def fail_writes(index, value):
+            if (index, value) != (1, 80):
+                raise OSError("test failure")
+            self.write(index, value)
+
+        with self.assertRaisesRegex(thresholds.ThresholdError, "could not be restored"):
+            thresholds.update_pair(self.read, fail_writes, (20, 40), (70, 80))
+        self.assertEqual(self.live, [20, 80])
+
+    def test_detect_driver_ignoring_write(self):
+        with self.assertRaisesRegex(thresholds.ThresholdError, "driver did not apply"):
+            thresholds.update_pair(self.read, lambda index, value: None, (20, 40), (70, 80))
+
+    def test_refuse_unexpected_driver_write(self):
+        def changed_pair(index, value):
+            self.live[:] = [19, 97]
+
+        with self.assertRaisesRegex(thresholds.ThresholdError, "Unexpected live"):
+            thresholds.update_pair(self.read, changed_pair, (20, 40), (70, 80))
+        self.assertEqual(self.live, [19, 97])
+
+    def test_invalid_args_cannot_enter_writer(self):
+        with patch.object(thresholds, "write_battery") as writer:
+            for args in (["../BAT1", "0", "100", "40", "80"],
+                         ["BAT1", "0", "100", "100", "80"],
+                         ["BAT1", "0", "100", "00", "80"],
+                         ["BAT1", "0", "100", "40", "101"]):
+                with self.subTest(args=args), self.assertRaises(thresholds.ThresholdError):
+                    thresholds.main(args)
+            writer.assert_not_called()
+
+    def test_sysfs_attribute_rejects_symlink_before_reading(self):
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            (folder / "attribute").symlink_to("/dev/null")
+            directory = thresholds.os.open(folder, thresholds.os.O_RDONLY)
+            try:
+                with self.assertRaises(OSError):
+                    thresholds.open_attribute(directory, "attribute")
+            finally:
+                thresholds.os.close(directory)
+
+
+if __name__ == "__main__":
+    unittest.main()

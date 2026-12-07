@@ -1,0 +1,210 @@
+#!/usr/bin/python3 -I
+"""Apply a compare-and-set pair of Linux battery charging thresholds."""
+
+import errno
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+from contextlib import contextmanager, ExitStack
+
+
+SUPPLIES = Path("/sys/class/power_supply")
+DEVICES = Path("/sys/devices")
+LOCK = "/run/cinnabat-thresholds.lock"
+ATTRIBUTES = ("charge_control_start_threshold", "charge_control_end_threshold")
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", re.ASCII)
+
+
+class ThresholdError(Exception):
+    pass
+
+
+def percent(text):
+    if not re.fullmatch(r"0|[1-9][0-9]?|100", text):
+        raise ThresholdError("Threshold must be an integer from 0 to 100.")
+    return int(text)
+
+
+def pair(start, stop):
+    values = (percent(start), percent(stop))
+    if values[0] >= values[1]:
+        raise ThresholdError("Start threshold must be lower than stop threshold.")
+    return values
+
+
+def open_attribute(directory, name, mode=os.O_RDONLY):
+    fd = os.open(name, mode | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        os.close(fd)
+        raise ThresholdError(f"Unexpected sysfs attribute {name}.")
+    return fd
+
+
+def read_attribute(directory, name):
+    fd = open_attribute(directory, name)
+    try:
+        return os.read(fd, 128).decode("ascii").strip()
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def battery_directory(name):
+    if not NAME.fullmatch(name):
+        raise ThresholdError("Invalid battery name.")
+    target = (SUPPLIES / name).resolve(strict=True)
+    if not target.is_relative_to(DEVICES) or target.parts[-2:] != ("power_supply", name):
+        raise ThresholdError("Unexpected sysfs battery location.")
+    fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != 0 or info.st_mode & 0o022:
+            raise ThresholdError("Unexpected sysfs battery ownership.")
+        if read_attribute(fd, "type") != "Battery" or read_attribute(fd, "present") != "1":
+            raise ThresholdError("The selected device is not a present battery.")
+        try:
+            scope = read_attribute(fd, "scope")
+        except FileNotFoundError:
+            scope = None
+        if scope not in (None, "System"):
+            raise ThresholdError("The selected battery is not a system power supply.")
+        if scope is None and not target.joinpath("device").is_symlink():
+            raise ThresholdError("Missing physical battery device link.")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def read_pair(directory):
+    return pair(*(read_attribute(directory, name) for name in ATTRIBUTES))
+
+
+def update_pair(read, write, expected, target):
+    current = read()
+    if current != expected:
+        raise ThresholdError(f"Thresholds changed externally to {current[0]}/{current[1]}.")
+
+    def change(from_pair, to_pair):
+        current_pair = list(from_pair)
+        order = (1, 0) if to_pair[0] >= from_pair[1] else (0, 1)
+        for index in order:
+            if current_pair[index] == to_pair[index]:
+                continue
+            if read() != tuple(current_pair):
+                raise ThresholdError("Thresholds changed while writing.")
+            write(index, to_pair[index])
+            current_pair[index] = to_pair[index]
+            if read() != tuple(current_pair):
+                raise ThresholdError(f"The driver did not apply {ATTRIBUTES[index]}.")
+
+    try:
+        change(current, target)
+    except (OSError, ThresholdError) as error:
+        try:
+            partial = read()
+            if any(value not in (current[index], target[index])
+                   for index, value in enumerate(partial)):
+                raise ThresholdError(f"Unexpected live thresholds {partial[0]}/{partial[1]}.")
+            change(partial, current)
+        except (OSError, ThresholdError) as rollback_error:
+            raise ThresholdError(
+                f"Write failed ({error}). Previous thresholds could not be restored "
+                f"({rollback_error})."
+            ) from error
+        raise ThresholdError(f"Write failed ({error}). Previous thresholds restored.") from error
+    return target
+
+
+def verify_upower_target(name):
+    """Check that the privileged request still targets the unclaimed internal battery."""
+    try:
+        from gi.repository import Gio, GLib
+
+        service = "org.freedesktop.UPower"
+        root = "/org/freedesktop/UPower"
+        interface = f"{service}.Device"
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+
+        def call(path, iface, method, parameters=None):
+            return bus.call_sync(service, path, iface, method, parameters, None,
+                                 Gio.DBusCallFlags.NO_AUTO_START, 3000, None).unpack()
+
+        paths, = call(root, service, "EnumerateDevices")
+        batteries = []
+        for path in paths:
+            values, = call(path, "org.freedesktop.DBus.Properties", "GetAll",
+                           GLib.Variant("(s)", (interface,)))
+            if (values.get("Type") == 2 and values.get("PowerSupply") is True
+                    and values.get("IsPresent") is True and values.get("IsRechargeable") is True):
+                batteries.append(values)
+
+        if len(batteries) != 1:
+            raise ThresholdError("UPower did not identify precisely one internal battery.")
+        battery = batteries[0]
+        if battery.get("NativePath", "").rsplit("/", 1)[-1] != name:
+            raise ThresholdError("The UPower battery changed before the write.")
+        if battery.get("ChargeThresholdEnabled") is not False:
+            raise ThresholdError("UPower controls the battery or its ownership could not be verified.")
+    except ThresholdError:
+        raise
+    except Exception as error:
+        raise ThresholdError(f"Could not verify battery ownership with UPower: {error}") from error
+
+
+def write_battery(name, expected, target):
+    lock = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    with ExitStack() as stack:
+        stack.callback(os.close, lock)
+        info = os.fstat(lock)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
+            raise ThresholdError("Unsafe threshold lock file.")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            if error.errno in (errno.EACCES, errno.EAGAIN):
+                raise ThresholdError("Another Cinnabat threshold write is in progress.") from error
+            raise
+        directory = stack.enter_context(battery_directory(name))
+        verify_upower_target(name)
+
+        # Confirm both attributes accept a write handle before changing either.
+        handles = []
+        for attribute in ATTRIBUTES:
+            fd = open_attribute(directory, attribute, os.O_WRONLY)
+            stack.callback(os.close, fd)
+            handles.append(fd)
+
+        def write(index, value):
+            data = f"{value}\n".encode("ascii")
+            fd = handles[index]
+            os.lseek(fd, 0, os.SEEK_SET)
+            if os.write(fd, data) != len(data):
+                raise ThresholdError(f"Short write to {ATTRIBUTES[index]}.")
+
+        return update_pair(lambda: read_pair(directory), write, expected, target)
+
+
+def main(args):
+    if len(args) != 5:
+        raise ThresholdError("Expected BATTERY EXPECTED_START EXPECTED_STOP START STOP.")
+    battery, old_start, old_stop, start, stop = args
+    if not NAME.fullmatch(battery):
+        raise ThresholdError("Invalid battery name.")
+    expected, target = pair(old_start, old_stop), pair(start, stop)
+    if os.geteuid() != 0:
+        raise ThresholdError("Administrator authorization is required.")
+    actual_start, actual_stop = write_battery(battery, expected, target)
+    print(json.dumps({"start": actual_start, "stop": actual_stop}))
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (OSError, ThresholdError, UnicodeError) as error:
+        print(str(error), file=sys.stderr)
+        sys.exit(1)

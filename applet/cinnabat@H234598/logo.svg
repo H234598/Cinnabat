@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="180" viewBox="0 0 900 180" role="img" aria-label="Cinnabat Ladeprofile">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="900" y2="180" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#153b5c"/><stop offset="1" stop-color="#248778"/>
+    </linearGradient>
+  </defs>
+  <rect width="900" height="180" rx="24" fill="url(#sky)"/>
+  <circle cx="94" cy="90" r="58" fill="#f5cb59" opacity=".18"/>
+  <path d="M104 39 69 98h28l-8 43 39-63h-29l12-39Z" fill="#ffd45c" stroke="#fff0b0" stroke-linejoin="round" stroke-width="4"/>
+  <path d="M180 64h55M180 90h72M180 116h44" fill="none" stroke="#d5f1ec" stroke-linecap="round" stroke-width="8" opacity=".8"/>
+  <text x="292" y="94" fill="#fff" font-family="Cantarell, DejaVu Sans, sans-serif" font-size="58" font-weight="700">Cinnabat</text>
+  <text x="296" y="132" fill="#d5f1ec" font-family="Cantarell, DejaVu Sans, sans-serif" font-size="22">Ladeprofile für deinen Akku</text>
+</svg>

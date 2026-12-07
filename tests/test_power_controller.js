@@ -1,0 +1,170 @@
+/* Run from the repository root with cjs tests/test_power_controller.js. */
+const GLib = imports.gi.GLib;
+imports.searchPath.unshift('applet/cinnabat@H234598');
+const { PowerController } = imports.power;
+
+const full = { start: 0, stop: 100 };
+const preset = { start: 75, stop: 80 };
+const custom = { start: 30, stop: 65 };
+const selected = { ...preset, enabled: true, matchPowerSaver: false };
+
+function check(condition, message) {
+    if (!condition)
+        throw new Error(message);
+}
+
+function fixture(options = {}) {
+    const snapshot = {
+        battery: {
+            name: 'CMB1', identity: 'serial-checked', raw: options.baseline ?? full,
+            owner: options.owner ?? false, preset, nativeSupported: options.native ?? false,
+        },
+        profile: 'balanced', onAC: false, state: 2, percentage: 80,
+    };
+    const operations = [];
+    let state = options.state ?? null;
+    const dependencies = {
+        monitor: {
+            watch() {},
+            read: async () => ({ ...snapshot, battery: { ...snapshot.battery } }),
+            async enable(battery, enabled) {
+                operations.push(['native', battery.name, enabled]);
+                snapshot.battery.owner = enabled;
+                snapshot.battery.raw = enabled ? preset : full;
+            },
+            destroy() {},
+        },
+        journal: {
+            load: () => state,
+            save: value => { state = value; },
+        },
+        writer: async (name, expected, target) => {
+            operations.push(['custom', name, expected, target]);
+            snapshot.battery.raw = target;
+        },
+    };
+    const controller = new PowerController(() => {}, dependencies);
+    return { snapshot, operations, dependencies, controller };
+}
+
+async function test() {
+    {
+        const { controller, snapshot, operations } = fixture({ baseline: custom });
+        controller.profile = selected;
+        await controller.apply('profile');
+        check(snapshot.battery.raw === preset || snapshot.battery.raw.stop === preset.stop, 'Apply profile');
+        controller.profile = { ...custom, enabled: true, matchPowerSaver: false };
+        await controller.apply('profile');
+        await controller.apply('default');
+        check(controller.state === null && snapshot.battery.raw.stop === custom.stop, 'Restore baseline');
+        check(operations.length === 2, 'Avoid writes when already effective');
+    }
+    {
+        const { controller, snapshot, operations } = fixture();
+        controller.profile = { ...selected, matchPowerSaver: true };
+        await controller.apply('profile');
+        check(operations.length === 0, 'Balanced profile allows full charging');
+        snapshot.profile = null;
+        await controller.apply('profile');
+        check(controller.error && operations.length === 0, 'Missing daemon keeps prior live values');
+        snapshot.profile = 'power-saver';
+        await controller.refresh();
+        check(snapshot.battery.raw.stop === 80 && !controller.error, 'Power saver applies thresholds');
+        snapshot.profile = 'performance';
+        await controller.refresh();
+        check(snapshot.battery.raw.stop === 100, 'Performance allows full charging');
+    }
+    {
+        const { controller, snapshot, dependencies } = fixture({ native: true });
+        controller.profile = selected;
+        await controller.apply('profile');
+        check(controller.state.owner && snapshot.battery.owner, 'Native UPower preset applied and journaled');
+        await controller.apply('full');
+        check(controller.state.override && !controller.state.owner && !snapshot.battery.owner, 'UPower suspended for full charging');
+        const restarted = new PowerController(() => {}, dependencies);
+        restarted.profile = selected;
+        snapshot.percentage = 100;
+        snapshot.state = 4;
+        await restarted.refresh();
+        check(restarted.state.override, '100 percent away from mains must not end override');
+        snapshot.onAC = true;
+        snapshot.percentage = 96;
+        await restarted.refresh();
+        check(restarted.state.override, 'Full status below 100 percent must not end override');
+        snapshot.percentage = 100;
+        await restarted.refresh();
+        check(!restarted.state.override && restarted.state.owner, 'Full on mains resumes selected profile');
+        await restarted.apply('default');
+        check(restarted.state === null && !snapshot.battery.owner && snapshot.battery.raw.stop === 100,
+            'System Default releases applet-owned UPower preset');
+    }
+    {
+        const { controller, snapshot, operations } = fixture({ owner: true, native: true, baseline: preset });
+        controller.profile = selected;
+        await controller.apply('profile');
+        check(!controller.error && !controller.state && operations.length === 0, 'Externally owned preset can be observed');
+        await controller.apply('full');
+        check(controller.error && operations.length === 0 && snapshot.battery.owner,
+            'Foreign native ownership is never disabled');
+    }
+    {
+        const { controller, snapshot, operations, dependencies } = fixture({
+            baseline: preset,
+            state: {
+                version: 1, identity: 'serial-checked', baseline: full, applied: full,
+                owner: false, override: false, pending: {
+                    target: preset, owner: false, override: false, release: false,
+                },
+            },
+        });
+        await controller.refresh();
+        check(controller.state.applied.stop === 80 && !controller.state.pending,
+            'Restart recovers an already committed write');
+        snapshot.battery.raw = custom;
+        const restarted = new PowerController(() => {}, dependencies);
+        await restarted.apply('default');
+        check(restarted.error && operations.length === 0, 'External thresholds survive release attempt');
+    }
+    {
+        const { controller, dependencies, operations } = fixture();
+        controller.profile = selected;
+        const read = dependencies.monitor.read;
+        let release;
+        dependencies.monitor.read = () => new Promise(resolve => {
+            release = async () => resolve(await read());
+            dependencies.monitor.read = read;
+        });
+        const refreshing = controller.refresh();
+        const applying = controller.apply('profile');
+        await release();
+        await Promise.all([refreshing, applying]);
+        check(operations.length === 1, 'Selection waits for in-flight monitor refresh');
+    }
+
+    {
+        const { controller, snapshot, operations, dependencies } = fixture({ native: true });
+        const failing = new PowerController(() => {}, {
+            ...dependencies, writer: async () => { throw new Error('Test denied'); },
+        });
+        failing.profile = selected;
+        await failing.apply('profile');
+        failing.profile = { ...custom, enabled: true };
+        await failing.apply('profile');
+        check(failing.error.includes('wiederhergestellt') && snapshot.battery.owner &&
+            snapshot.battery.raw.stop === 80 && operations.length === 3,
+        'Restore the applet-owned UPower preset after the custom path failed');
+        controller.destroy();
+    }
+
+    print('7 Cinnabat controller scenarios passed');
+}
+
+const loop = new GLib.MainLoop(null, false);
+let failed = false;
+test().catch(error => {
+    failed = true;
+    printerr(error.stack || error.message);
+}).finally(() => loop.quit());
+loop.run();
+if (failed)
+    imports.system.exit(1);

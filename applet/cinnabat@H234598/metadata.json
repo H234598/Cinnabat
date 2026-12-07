@@ -1,0 +1,8 @@
+{
+  "uuid": "cinnabat@H234598",
+  "name": "Cinnabat",
+  "description": "Ladeprofile und Akkuzustand für Cinnamon",
+  "icon": "thunderbolt-symbolic",
+  "cinnamon-version": ["6.8"],
+  "max-instances": 1
+}
