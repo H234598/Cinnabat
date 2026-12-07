@@ -3,6 +3,7 @@
 
 import errno
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,8 @@ SUPPLIES = Path("/sys/class/power_supply")
 DEVICES = Path("/sys/devices")
 LOCK = "/run/cinnabat-thresholds.lock"
 ATTRIBUTES = ("charge_control_start_threshold", "charge_control_end_threshold")
+OWNER = re.compile(r":[0-9]+\.[0-9]+", re.ASCII)
+TOKEN = re.compile(r"[0-9a-f]{64}", re.ASCII)
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", re.ASCII)
 
 
@@ -84,33 +87,41 @@ def read_pair(directory):
     return pair(*(read_attribute(directory, name) for name in ATTRIBUTES))
 
 
-def update_pair(read, write, expected, target):
+def update_pair(read, write, expected, target, verify=lambda: None):
     current = read()
     if current != expected:
         raise ThresholdError(f"Thresholds changed externally to {current[0]}/{current[1]}.")
 
-    def change(from_pair, to_pair):
-        current_pair = list(from_pair)
-        order = (1, 0) if to_pair[0] >= from_pair[1] else (0, 1)
+    current_pair = list(current)
+    confirmed = []
+    order = (1, 0) if target[0] >= current[1] else (0, 1)
+    try:
         for index in order:
-            if current_pair[index] == to_pair[index]:
+            if current_pair[index] == target[index]:
                 continue
+            verify()
             if read() != tuple(current_pair):
                 raise ThresholdError("Thresholds changed while writing.")
-            write(index, to_pair[index])
-            current_pair[index] = to_pair[index]
-            if read() != tuple(current_pair):
-                raise ThresholdError(f"The driver did not apply {ATTRIBUTES[index]}.")
-
-    try:
-        change(current, target)
+            write(index, target[index])
+            observed = current_pair.copy()
+            observed[index] = target[index]
+            measured = read()
+            if measured != tuple(observed):
+                raise ThresholdError(f"The driver did not apply {ATTRIBUTES[index]} as requested.")
+            confirmed.append(index)
+            current_pair = observed
     except (OSError, ThresholdError) as error:
         try:
-            partial = read()
-            if any(value not in (current[index], target[index])
-                   for index, value in enumerate(partial)):
-                raise ThresholdError(f"Unexpected live thresholds {partial[0]}/{partial[1]}.")
-            change(partial, current)
+            if read() != tuple(current_pair):
+                raise ThresholdError("Live thresholds differ from the last confirmed state.")
+            for index in reversed(confirmed):
+                verify()
+                if read() != tuple(current_pair):
+                    raise ThresholdError("Thresholds changed before rollback.")
+                write(index, current[index])
+                current_pair[index] = current[index]
+                if read() != tuple(current_pair):
+                    raise ThresholdError("The driver did not confirm the rollback.")
         except (OSError, ThresholdError) as rollback_error:
             raise ThresholdError(
                 f"Write failed ({error}). Previous thresholds could not be restored "
@@ -120,7 +131,7 @@ def update_pair(read, write, expected, target):
     return target
 
 
-def verify_upower_target(name):
+def verify_upower_target(name, directory, expected_owner=None, expected_token=None):
     """Check that the privileged request still targets the unclaimed internal battery."""
     try:
         from gi.repository import Gio, GLib
@@ -130,14 +141,24 @@ def verify_upower_target(name):
         interface = f"{service}.Device"
         bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
 
-        def call(path, iface, method, parameters=None):
-            return bus.call_sync(service, path, iface, method, parameters, None,
+        dbus = "org.freedesktop.DBus"
+
+        def call(destination, path, iface, method, parameters=None):
+            return bus.call_sync(destination, path, iface, method, parameters, None,
                                  Gio.DBusCallFlags.NO_AUTO_START, 3000, None).unpack()
 
-        paths, = call(root, service, "EnumerateDevices")
+        def name_owner():
+            owner, = call(dbus, "/org/freedesktop/DBus", dbus, "GetNameOwner",
+                          GLib.Variant("(s)", (service,)))
+            return owner
+
+        owner = name_owner()
+        if expected_owner is not None and owner != expected_owner:
+            raise ThresholdError("The UPower service changed before the write.")
+        paths, = call(owner, root, service, "EnumerateDevices")
         batteries = []
         for path in paths:
-            values, = call(path, "org.freedesktop.DBus.Properties", "GetAll",
+            values, = call(owner, path, "org.freedesktop.DBus.Properties", "GetAll",
                            GLib.Variant("(s)", (interface,)))
             if (values.get("Type") == 2 and values.get("PowerSupply") is True
                     and values.get("IsPresent") is True and values.get("IsRechargeable") is True):
@@ -150,13 +171,23 @@ def verify_upower_target(name):
             raise ThresholdError("The UPower battery changed before the write.")
         if battery.get("ChargeThresholdEnabled") is not False:
             raise ThresholdError("UPower controls the battery or its ownership could not be verified.")
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+        device = [name, battery.get("Vendor", ""), battery.get("Model", ""), battery.get("Serial", ""),
+                  boot_id, str(os.fstat(directory).st_ino)]
+        encoded = json.dumps(device, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        token = hashlib.sha256(encoded).hexdigest()
+        if expected_token is not None and token != expected_token:
+            raise ThresholdError("The physical battery changed before the write.")
+        if name_owner() != owner:
+            raise ThresholdError("The UPower service changed during verification.")
+        return owner, token
     except ThresholdError:
         raise
     except Exception as error:
         raise ThresholdError(f"Could not verify battery ownership with UPower: {error}") from error
 
 
-def write_battery(name, expected, target):
+def write_battery(name, owner, token, expected, target):
     lock = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     with ExitStack() as stack:
         stack.callback(os.close, lock)
@@ -170,7 +201,7 @@ def write_battery(name, expected, target):
                 raise ThresholdError("Another Cinnabat threshold write is in progress.") from error
             raise
         directory = stack.enter_context(battery_directory(name))
-        verify_upower_target(name)
+        verify_upower_target(name, directory, owner, token)
 
         # Confirm both attributes accept a write handle before changing either.
         handles = []
@@ -186,19 +217,33 @@ def write_battery(name, expected, target):
             if os.write(fd, data) != len(data):
                 raise ThresholdError(f"Short write to {ATTRIBUTES[index]}.")
 
-        return update_pair(lambda: read_pair(directory), write, expected, target)
+        # Check UPower again at the actual write boundary, including rollback.
+        def verify():
+            verify_upower_target(name, directory, owner, token)
+
+        return update_pair(lambda: read_pair(directory), write, expected, target, verify)
 
 
 def main(args):
-    if len(args) != 5:
-        raise ThresholdError("Expected BATTERY EXPECTED_START EXPECTED_STOP START STOP.")
-    battery, old_start, old_stop, start, stop = args
-    if not NAME.fullmatch(battery):
-        raise ThresholdError("Invalid battery name.")
+    if len(args) == 2 and args[0] == "--inspect":
+        battery = args[1]
+        with battery_directory(battery) as directory:
+            owner, token = verify_upower_target(battery, directory)
+            start, stop = read_pair(directory)
+        print(json.dumps({"battery": battery, "owner": owner, "token": token,
+                          "start": start, "stop": stop}))
+        return
+    if len(args) != 7:
+        raise ThresholdError(
+            "Expected BATTERY OWNER TOKEN EXPECTED_START EXPECTED_STOP START STOP."
+        )
+    battery, owner, token, old_start, old_stop, start, stop = args
+    if not NAME.fullmatch(battery) or not OWNER.fullmatch(owner) or not TOKEN.fullmatch(token):
+        raise ThresholdError("Invalid battery identity or UPower connection.")
     expected, target = pair(old_start, old_stop), pair(start, stop)
     if os.geteuid() != 0:
         raise ThresholdError("Administrator authorization is required.")
-    actual_start, actual_stop = write_battery(battery, expected, target)
+    actual_start, actual_stop = write_battery(battery, owner, token, expected, target)
     print(json.dumps({"start": actual_start, "stop": actual_stop}))
 
 

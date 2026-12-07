@@ -96,6 +96,23 @@ class ProfileStoreTests(unittest.TestCase):
         self.assertIsNone(merged["activeId"])
         self.assertEqual([p["id"] for p in merged["profiles"]], ["travel"])
 
+    def test_concurrent_threshold_edits_cannot_persist_invalid_pair(self):
+        base = {
+            "version": 1, "activeId": None,
+            "profiles": [{"id": "standard", "name": "Standard", "start": 40, "stop": 80,
+                          "enabled": True, "matchPowerSaver": False}],
+        }
+        desired = json.loads(json.dumps(base))
+        desired["profiles"][0]["start"] = 70
+        latest = json.loads(json.dumps(base))
+        latest["profiles"][0]["stop"] = 60
+
+        with self.assertRaisesRegex(SETTINGS_MODULE.ProfileConflict, "parallel so geändert"):
+            SETTINGS_MODULE.merge_profile_intents(base, desired, latest)
+
+        self.assertEqual(latest["profiles"][0]["start"], 40)
+        self.assertEqual(latest["profiles"][0]["stop"], 60)
+
 
 if __name__ == "__main__":
     unittest.main()

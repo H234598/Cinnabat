@@ -1,13 +1,15 @@
 /* Shared, versioned profile state for the Cinnabat applet and settings. */
 var ProfileStore = class ProfileStore {
-    constructor() {
+    constructor(appletDirectory) {
         const GLib = imports.gi.GLib;
         this._Gio = imports.gi.Gio;
         this._GLib = GLib;
+        if (typeof appletDirectory !== 'string' || !appletDirectory)
+            throw new Error('Das Applet-Verzeichnis muss an ProfileStore übergeben werden.');
         const configHome = GLib.getenv('XDG_CONFIG_HOME') || GLib.build_filenamev([GLib.get_home_dir(), '.config']);
         this._directory = GLib.build_filenamev([configHome, 'cinnabat']);
         this._path = GLib.build_filenamev([this._directory, 'profiles.json']);
-        this._script = GLib.build_filenamev([imports.misc.extensionUtils.getCurrentExtension().path, 'settings.py']);
+        this._script = GLib.build_filenamev([appletDirectory, 'settings.py']);
         this._monitor = null;
         this._watchers = [];
         this._pending = 0;
@@ -15,18 +17,28 @@ var ProfileStore = class ProfileStore {
 
     _defaults() {
         return { version: 1, activeId: null, profiles: [
-            { id: 'standard', name: 'Standard', start: 40, stop: 80, enabled: true, matchPowerSaver: false }
+            { id: 'standard', name: 'Standard', start: 75, stop: 80, enabled: true, matchPowerSaver: false }
         ] };
     }
 
     _normalize(data) {
         if (!data || data.version !== 1 || !Array.isArray(data.profiles))
             throw new Error('Das gespeicherte Ladeprofilformat wird nicht unterstützt.');
-        const profiles = data.profiles.filter(p => p && typeof p.id === 'string' && typeof p.name === 'string' &&
-            typeof p.start === 'number' && typeof p.stop === 'number')
-            .map(p => ({ id: p.id, name: p.name, start: p.start, stop: p.stop,
-                enabled: p.enabled === true, matchPowerSaver: p.matchPowerSaver === true }))
-            .filter(p => Number.isInteger(p.start) && Number.isInteger(p.stop) && p.start >= 0 && p.start <= 99 && p.stop >= 1 && p.stop <= 100 && p.start < p.stop);
+        const profiles = data.profiles.map(p => {
+            if (!p || typeof p.id !== 'string' || typeof p.name !== 'string' ||
+                typeof p.start !== 'number' || typeof p.stop !== 'number')
+                throw new Error('Das gespeicherte Ladeprofil enthält ungültige Felder.');
+            return { id: p.id, name: p.name.trim(), start: p.start, stop: p.stop,
+                enabled: p.enabled === true, matchPowerSaver: p.matchPowerSaver === true };
+        });
+        const ids = new Set();
+        for (const profile of profiles) {
+            if (!profile.id || !profile.name || ids.has(profile.id) || !Number.isInteger(profile.start) ||
+                !Number.isInteger(profile.stop) || profile.start < 0 || profile.start > 99 ||
+                profile.stop < 1 || profile.stop > 100 || profile.start >= profile.stop)
+                throw new Error('Das gespeicherte Ladeprofil enthält ungültige oder widersprüchliche Werte.');
+            ids.add(profile.id);
+        }
         const activeId = typeof data.activeId === 'string' && profiles.some(p => p.id === data.activeId) ? data.activeId : null;
         return { version: 1, activeId, profiles };
     }

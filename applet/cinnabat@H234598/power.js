@@ -1,6 +1,7 @@
 const { Gio, GLib } = imports.gi;
 const ByteArray = imports.byteArray;
 
+const DBUS = 'org.freedesktop.DBus';
 const UPOWER = 'org.freedesktop.UPower';
 const UPOWER_PATH = '/org/freedesktop/UPower';
 const DEVICE = `${UPOWER}.Device`;
@@ -76,24 +77,30 @@ async function activeProfile(bus) {
     return null;
 }
 
-function batteryInfo(values, path) {
+function batteryInfo(values, path, serviceOwner) {
     const name = values.NativePath?.split('/').pop();
     if (!name || !NAME.test(name))
         return null;
     let bootId = null;
-    if (!values.Serial) {
-        try {
-            bootId = readFile('/proc/sys/kernel/random/boot_id');
-        } catch (error) {
-            return null;
-        }
+    let token = null;
+    const device = [name, values.Vendor ?? '', values.Model ?? '', values.Serial ?? ''];
+    try {
+        bootId = readFile('/proc/sys/kernel/random/boot_id');
+        const info = Gio.File.new_for_path(`${SYSFS}/${name}`)
+            .query_info('unix::inode', Gio.FileQueryInfoFlags.NONE, null);
+        const snapshotId = JSON.stringify([...device, bootId, String(info.get_attribute_uint64('unix::inode'))]);
+        token = GLib.compute_checksum_for_string(GLib.ChecksumType.SHA256, snapshotId, -1);
+    } catch (error) {
+        // A missing physical identity leaves this battery read-only.
     }
-    const identity = JSON.stringify([name, values.Vendor, values.Model, values.Serial, bootId]);
+    // Preserve the existing journal identity format.
+    const identity = JSON.stringify([name, values.Vendor, values.Model, values.Serial,
+        values.Serial ? null : bootId]);
     const preset = { start: values.ChargeStartThreshold, stop: values.ChargeEndThreshold };
     return {
         name, identity, raw: thresholds(name),
         capacity: values.Capacity,
-        path, owner: values.ChargeThresholdEnabled,
+        path, serviceOwner, token, owner: values.ChargeThresholdEnabled,
         nativeSupported: values.ChargeThresholdSupported === true &&
             (values.ChargeThresholdSettingsSupported & 3) === 3,
         preset: validPair(preset) ? preset : null,
@@ -141,11 +148,14 @@ var PowerMonitor = class PowerMonitor {
         let root;
         let display;
         let paths;
+        let serviceOwner;
         try {
+            [serviceOwner] = await call(bus, DBUS, '/org/freedesktop/DBus', DBUS,
+                'GetNameOwner', new GLib.Variant('(s)', [UPOWER]));
             [root, display, [paths]] = await Promise.all([
-                properties(bus, UPOWER, UPOWER_PATH, UPOWER),
-                properties(bus, UPOWER, DISPLAY, DEVICE),
-                call(bus, UPOWER, UPOWER_PATH, UPOWER, 'EnumerateDevices'),
+                properties(bus, serviceOwner, UPOWER_PATH, UPOWER).catch(() => ({})),
+                properties(bus, serviceOwner, DISPLAY, DEVICE).catch(() => ({})),
+                call(bus, serviceOwner, UPOWER_PATH, UPOWER, 'EnumerateDevices'),
             ]);
         } catch (error) {
             return { profile: await profilePromise, uptime, issue: 'UPower ist nicht erreichbar.' };
@@ -156,13 +166,13 @@ var PowerMonitor = class PowerMonitor {
         try {
             // Failure to inspect any enumerated device prevents a unique write target.
             const devices = await Promise.all(paths.filter(path => path !== DISPLAY)
-                .map(async path => [path, await properties(bus, UPOWER, path, DEVICE)]));
+                .map(async path => [path, await properties(bus, serviceOwner, path, DEVICE)]));
             const internal = devices.filter(([, values]) => values.Type === 2 &&
                 values.PowerSupply === true && values.IsPresent === true &&
                 values.IsRechargeable === true);
             if (internal.length === 1) {
                 const [path, values] = internal[0];
-                battery = batteryInfo(values, path);
+                battery = batteryInfo(values, path, serviceOwner);
             }
             if (!battery)
                 issue = internal.length > 1 ? 'Mehrere interne Akkus erkannt.' :
@@ -179,8 +189,14 @@ var PowerMonitor = class PowerMonitor {
         };
     }
 
-    enable(battery, enabled) {
-        return call(this._bus, UPOWER, battery.path, DEVICE, 'EnableChargeThreshold',
+    async enable(battery, enabled) {
+        const { battery: current } = await this.read();
+        if (!battery.token || current?.token !== battery.token ||
+            current.serviceOwner !== battery.serviceOwner || current.path !== battery.path ||
+            current.owner !== battery.owner || !current.nativeSupported ||
+            !equalPair(current.raw, battery.raw) || !equalPair(current.preset, battery.preset))
+            throw new Error('Akku, Ladegrenzen oder UPower haben sich vor der Änderung geändert.');
+        return call(this._bus, current.serviceOwner, current.path, DEVICE, 'EnableChargeThreshold',
             new GLib.Variant('(b)', [enabled]));
     }
 
@@ -204,13 +220,15 @@ var StateJournal = class StateJournal {
         const value = JSON.parse(readFile(this._path));
         if (value.version !== 1 || typeof value.identity !== 'string' ||
             !validPair(value.baseline) || !validPair(value.applied) ||
-            typeof value.owner !== 'boolean' || typeof value.override !== 'boolean' ||
+            (value.owner !== undefined && typeof value.owner !== 'boolean') ||
+            typeof value.override !== 'boolean' ||
             (value.pending && (!validPair(value.pending.target) ||
-                typeof value.pending.owner !== 'boolean' ||
+                (value.pending.owner !== undefined && typeof value.pending.owner !== 'boolean') ||
                 typeof value.pending.override !== 'boolean' ||
                 typeof value.pending.release !== 'boolean')))
             throw new Error('Das Protokoll der Ladegrenzen ist ungültig.');
-        return value;
+        return { ...value, owner: value.owner ?? false, pending: value.pending ?
+            { ...value.pending, owner: value.pending.owner ?? false } : undefined };
     }
 
     save(state) {
@@ -226,9 +244,9 @@ var StateJournal = class StateJournal {
     }
 };
 
-function writeThresholds(name, expected, target) {
-    const argv = [PKEXEC, '--disable-internal-agent', HELPER, name,
-        expected.start, expected.stop, target.start, target.stop].map(String);
+function writeThresholds(battery, expected, target) {
+    const argv = [PKEXEC, '--disable-internal-agent', HELPER,
+        battery.name, battery.serviceOwner, battery.token, expected.start, expected.stop, target.start, target.stop].map(String);
     return new Promise((resolve, reject) => {
         try {
             const process = Gio.Subprocess.new(argv, Gio.SubprocessFlags.STDOUT_PIPE |
@@ -286,6 +304,7 @@ var PowerController = class PowerController {
         this._monitor = dependencies.monitor ?? new PowerMonitor();
         this._journal = dependencies.journal ?? new StateJournal();
         this._writer = dependencies.writer ?? writeThresholds;
+        this._usesSystemWriter = !dependencies.writer;
         this._toolsAvailable = Boolean(dependencies.writer) ||
             [HELPER, PKEXEC].every(path => GLib.file_test(path, GLib.FileTest.IS_EXECUTABLE));
         try {
@@ -310,16 +329,18 @@ var PowerController = class PowerController {
         if (!battery)
             return 'Akkudaten werden gelesen.';
         if (this.state && this.state.identity !== battery.identity)
-            return 'Das Ladeprotokoll gehört zu einem anderen Akku oder Systemstart.';
+            return 'Akku oder Systemstart stimmt mit dem Ladeprotokoll nicht überein. Siehe „Wiederherstellung“ in der Anleitung.';
         if (this.state && (!equalPair(battery.raw, this.state.applied) ||
             battery.owner !== this.state.owner))
-            return 'Die Ladegrenzen oder ihre Zuständigkeit haben sich außerhalb von Cinnabat geändert.';
+            return 'Ladegrenzen oder Zuständigkeit haben sich geändert. Siehe „Wiederherstellung“ in der Anleitung.';
         if (battery.owner === true && !this.state?.owner)
             return 'UPower verwaltet die Ladegrenzen.';
         if (typeof battery.owner !== 'boolean')
             return 'Die Zuständigkeit für die Ladegrenzen ist unbekannt.';
         if (!battery.raw)
             return 'Der Treiber bietet keine zwei lesbaren Ladegrenzen.';
+        if (this._usesSystemWriter && !battery.token)
+            return 'Die aktuelle Akku-Identität konnte nicht bestätigt werden.';
         if (!this._toolsAvailable && !battery.nativeSupported)
             return 'Der Ladegrenzen-Helfer oder Polkit ist nicht installiert.';
         return null;
@@ -404,8 +425,18 @@ var PowerController = class PowerController {
         if (this.state?.override && reachedFull)
             await this.apply(this.profile ? 'profile' : 'default');
         else if (this.state && !this.state.override && this.profile?.matchPowerSaver &&
-            previousProfile !== this.snapshot.profile && this.snapshot.profile)
-            await this.apply('profile');
+            this.snapshot.profile) {
+            const desired = profileTarget(this.profile, this.snapshot.profile);
+            const actual = this.snapshot.battery?.raw;
+            const key = JSON.stringify([desired, actual, this.snapshot.profile,
+                this.snapshot.battery?.serviceOwner]);
+            if (equalPair(desired, actual)) {
+                this._lastCoupledAttempt = null;
+            } else if (this._lastCoupledAttempt !== key) {
+                this._lastCoupledAttempt = key;
+                await this.apply('profile');
+            }
+        }
     }
 
     async apply(action) {
@@ -431,12 +462,14 @@ var PowerController = class PowerController {
                 return;
             this._recoverPending();
             let battery = this.snapshot.battery;
+            if (this._journalError)
+                throw new Error(`${this._journalError} Siehe „Wiederherstellung“ in der Anleitung.`);
             if (action === 'default' && !this.state)
                 return;
             if (action === 'default' && !this._journalError && battery &&
                 this.state.identity === battery.identity &&
-                !this.state.owner && (equalPair(battery.raw, this.state.baseline) ||
-                    (battery.owner === true && equalPair(battery.raw, battery.preset)))) {
+                ((battery.owner === false && equalPair(battery.raw, this.state.baseline)) ||
+                    (!this.state.owner && battery.owner === true && equalPair(battery.raw, battery.preset)))) {
                 this._save(null);
                 return;
             }
@@ -486,7 +519,7 @@ var PowerController = class PowerController {
                 if (!this._toolsAvailable)
                     throw new Error('Für diese Ladegrenzen wird der Cinnabat-Helfer benötigt.');
                 await this._write(state, { target, owner: false, override, release },
-                    () => this._writer(battery.name, battery.raw, target));
+                    () => this._writer(battery, battery.raw, target));
             } else {
                 this._save(release ? null : { ...state, override });
             }

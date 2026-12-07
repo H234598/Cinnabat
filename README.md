@@ -18,7 +18,7 @@ Open **System Settings → Applets** in Cinnamon, select **Cinnabat**, and add i
 
 ### Enable custom thresholds
 
-Install the optional helper to apply a pair of thresholds different from the UPower preset. This step requires Python 3 with PyGObject and Gio, administrator access, and a desktop PolicyKit authentication agent. The helper is installed in a fixed, root-controlled location. Run these commands from a trusted copy of the release.
+Install the optional helper to apply a pair of thresholds different from the UPower preset. This step requires Python 3.9 or later with PyGObject and Gio, administrator access, and a desktop PolicyKit authentication agent. The helper is installed in a fixed, root-controlled location. Run these commands from a trusted copy of the release.
 
 ```sh
 sudo install -D -o root -g root -m 0755 backend/cinnabat-thresholds /usr/local/libexec/cinnabat-thresholds
@@ -44,9 +44,30 @@ When another program manages charge thresholds, settle which program should cont
 - Cinnabat discovers internal power-supply batteries through the service. Custom thresholds require an unambiguous supported battery that exposes both charge threshold attributes. Drivers with only one supported threshold, no thresholds, or ambiguous battery identity may still provide telemetry and profile editing.
 - Cinnabat uses the current Power Profiles D-Bus service or its legacy name. It can coexist with TuneD through `tuned-ppd` and with `power-profiles-daemon`.
 - On compatible devices with both threshold registers and an inactive UPower preset, Cinnabat can apply the exact UPower preset without the helper when the observed starting thresholds are 0/100. Cinnabat verifies the registers and corresponding UPower state. If UPower was already managing the thresholds outside Cinnabat, the panel displays the system state.
-- On devices with unsupported hardware or missing authorization, the panel describes which controls are unavailable.
+- An end-threshold-only driver or firmware-only threshold mode can still report battery telemetry. The applet reports when it cannot verify two writable thresholds. It does not approximate a pair by writing one threshold.
+- If the system reports no readable UPower battery, the applet keeps profile editing available and shows the missing service or battery. If the power-profile interface is unavailable, independent profiles can still be applied on supported batteries. A coupled profile holds the last confirmed settings while the power profile is unknown.
 
 See the [UPower device interface](https://upower.freedesktop.org/docs/Device.html) and the [Linux power-supply ABI](https://www.kernel.org/doc/Documentation/ABI/testing/sysfs-class-power).
+
+## Recover an interrupted threshold change
+
+Start with **System Default**. Cinnabat restores an earlier pair when the battery identity and live thresholds agree with the recorded state. If an interrupted change leaves an ambiguous threshold pair or the battery identity cannot be verified after reboot, Cinnabat reports the conflict and leaves the observed values in place.
+
+If the optional helper is installed, an administrator can use its read-only inspection command with the actual Linux battery name. It reports the current UPower instance, a device token, and the two live thresholds. Keep the saved threshold journal at `${XDG_CONFIG_HOME:-$HOME/.config}/cinnabat/threshold-state.json` available when determining which values to restore.
+
+```sh
+/usr/local/libexec/cinnabat-thresholds --inspect "${battery:?Set the Linux battery name}"
+```
+
+If inspection identifies the intended battery and its settings are unmanaged by UPower, the administrator can supply the newly inspected values and the independently confirmed target pair.
+
+```sh
+pkexec --disable-internal-agent /usr/local/libexec/cinnabat-thresholds \
+  "${battery:?}" "${upower_owner:?}" "${device_token:?}" \
+  "${observed_start:?}" "${observed_stop:?}" "${confirmed_start:?}" "${confirmed_stop:?}"
+```
+
+Read back the result. If it matches, move the previous journal to a backup name before reloading the applet, so it remains available for diagnosis without being reused. When inspection cannot confirm the battery or UPower owns the active limits, recover through the system tool that manages the limits. UPower’s interface does not provide an atomic compare-and-set operation, so run Cinnabat as the sole charge-limit manager for the battery.
 
 ## Remove
 
@@ -62,4 +83,4 @@ The last command applies if you installed the optional helper. The profiles are 
 
 ## License
 
-Cinnabat is distributed under the MIT license. See [LICENSE](LICENSE). The menu and applet lifecycle follow patterns from [codex-history-dispatcher](https://github.com/H234598/codex-history-dispatcher), an MIT-licensed project by H234598.
+Cinnabat is distributed under the MIT license. See [LICENSE](LICENSE). The menu and applet lifecycle follow patterns from [codex-history-dispatcher](https://github.com/H234598/codex-history-dispatcher), an MIT-licensed project by H234598. The settings header uses the layout as a reference from [speed-of-cinnamon](https://github.com/H234598/speed-of-cinnamon), also MIT-licensed. Cinnabat’s logo and settings code were created for this project.

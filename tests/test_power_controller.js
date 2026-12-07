@@ -1,7 +1,7 @@
 /* Run from the repository root with cjs tests/test_power_controller.js. */
 const GLib = imports.gi.GLib;
 imports.searchPath.unshift('applet/cinnabat@H234598');
-const { PowerController } = imports.power;
+const { PowerController, PowerMonitor } = imports.power;
 
 const full = { start: 0, stop: 100 };
 const preset = { start: 75, stop: 80 };
@@ -38,8 +38,8 @@ function fixture(options = {}) {
             load: () => state,
             save: value => { state = value; },
         },
-        writer: async (name, expected, target) => {
-            operations.push(['custom', name, expected, target]);
+        writer: async (battery, expected, target) => {
+            operations.push(['custom', battery.name, expected, target]);
             snapshot.battery.raw = target;
         },
     };
@@ -156,7 +156,105 @@ async function test() {
         controller.destroy();
     }
 
-    print('7 Cinnabat controller scenarios passed');
+    {
+        const { controller, snapshot, dependencies, operations } = fixture();
+        controller.profile = { ...selected, matchPowerSaver: true };
+        snapshot.profile = 'power-saver';
+        const writer = dependencies.writer;
+        const switching = new PowerController(() => {}, {
+            ...dependencies,
+            writer: async (...args) => {
+                await writer(...args);
+                snapshot.profile = 'balanced';
+            },
+        });
+        switching.profile = controller.profile;
+        await switching.apply('profile');
+        check(switching.snapshot.profile === 'balanced' && snapshot.battery.raw.stop === 80,
+            'Post-write read can observe a PPD transition');
+        await switching.refresh();
+        check(snapshot.battery.raw.stop === 100 && operations.length === 2,
+            'Refresh compares actual and desired values even after the transition is consumed');
+    }
+    {
+        const { controller, operations } = fixture({
+            state: {
+                version: 1, identity: 'serial-checked', baseline: full, applied: preset,
+                owner: true, override: false,
+            },
+        });
+        await controller.apply('default');
+        check(!controller.state && operations.length === 0,
+            'A reset to the verified pre-ownership baseline clears an obsolete journal without writes');
+    }
+    {
+        const { controller, operations } = fixture({
+            baseline: { start: 0, stop: 80 },
+            state: {
+                version: 1, identity: 'serial-checked', baseline: full, applied: full,
+                owner: false, override: false, pending: {
+                    target: preset, owner: false, override: false, release: false,
+                },
+            },
+        });
+        await controller.apply('default');
+        check(controller.state?.pending && controller.error.includes('Wiederherstellung') &&
+            operations.length === 0, 'An interrupted partial pair fails closed with explicit recovery');
+    }
+    {
+        const expected = {
+            token: 'same-device-token', serviceOwner: ':1.11', path: '/test/battery',
+            owner: false, nativeSupported: true, raw: full, preset,
+        };
+        let rejected = false;
+        try {
+            await PowerMonitor.prototype.enable.call({
+                read: async () => ({ battery: { ...expected, serviceOwner: ':1.99' } }),
+            }, expected, true);
+        } catch (error) {
+            rejected = String(error).includes('UPower');
+        }
+        check(rejected, 'A replacement UPower service never receives a stale write');
+    }
+    {
+        const UPOWER = 'org.freedesktop.UPower';
+        const UPOWER_PATH = '/org/freedesktop/UPower';
+        const path = UPOWER_PATH + '/devices/battery_test';
+        const deliveries = [];
+        const bus = {
+            call(destination, object, iface, method, parameters, replyType, flags, timeout,
+                cancellation, callback) {
+                deliveries.push([destination, object, method]);
+                let response;
+                if (method === 'GetNameOwner')
+                    response = [':1.23'];
+                else if (method === 'EnumerateDevices')
+                    response = [[path]];
+                else if (object === path)
+                    response = [{ NativePath: new GLib.Variant('s', 'CINNABAT_TEST_ONLY'),
+                        Type: new GLib.Variant('u', 2), PowerSupply: new GLib.Variant('b', true),
+                        IsPresent: new GLib.Variant('b', true), IsRechargeable: new GLib.Variant('b', true),
+                        ChargeThresholdEnabled: new GLib.Variant('b', false) }];
+                else if (object === UPOWER_PATH)
+                    response = [{ OnBattery: new GLib.Variant('b', false) }];
+                else
+                    response = new Error('test service unavailable');
+                callback(this, response);
+            },
+            call_finish(response) {
+                if (response instanceof Error)
+                    throw response;
+                return { deep_unpack: () => response };
+            },
+        };
+        const snapshot = await PowerMonitor.prototype.read.call({ _bus: bus });
+        check(snapshot.battery?.name === 'CINNABAT_TEST_ONLY' && !snapshot.issue &&
+            snapshot.percentage === null, 'Missing DisplayDevice preserves battery discovery');
+        check(deliveries.filter(([, object]) => object === path).every(([destination]) => destination === ':1.23'),
+            'Device reads bind the enumerating service instance');
+    }
+
+    print('12 Cinnabat controller scenarios passed');
 }
 
 const loop = new GLib.MainLoop(null, false);

@@ -32,14 +32,16 @@ function limitsText(pair) {
 class CinnabatApplet extends Applet.IconApplet {
     constructor(metadata, orientation, panelHeight, instanceId) {
         super(orientation, panelHeight, instanceId);
-        this._metadata = metadata;
+        this._appletDirectory = metadata.path ?? GLib.build_filenamev([
+            GLib.get_user_data_dir(), 'cinnamon', 'applets', metadata.uuid,
+        ]);
         this._profiles = { activeId: null, profiles: [] };
         this._items = new Map();
         this.set_applet_icon_symbolic_name('thunderbolt-symbolic');
         this.menuManager = new PopupMenu.PopupMenuManager(this);
         this.menu = new Applet.AppletPopupMenu(this, orientation);
         this.menuManager.addMenu(this.menu);
-        this._store = new ProfileStore();
+        this._store = new ProfileStore(this._appletDirectory);
         try {
             this._controller = new PowerController(() => {
                 this._render();
@@ -78,6 +80,8 @@ class CinnabatApplet extends Applet.IconApplet {
             }
         } catch (error) {
             this._storeError = error.message;
+            if (this._controller)
+                this._controller.profile = null;
             if (!this._statusItem)
                 this._buildMenu();
         }
@@ -97,7 +101,7 @@ class CinnabatApplet extends Applet.IconApplet {
     _buildMenu() {
         this.menu.removeAll();
         this._items.clear();
-        this._statusItem = new PopupMenu.PopupMenuItem('', { reactive: false, can_focus: false });
+        this._statusItem = new PopupMenu.PopupMenuItem('', { reactive: false });
         this._statusItem.label.add_style_class_name('cinnabat-status');
         this._statusItem.label.clutter_text.line_wrap = true;
         this._statusItem.label.clutter_text.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
@@ -125,18 +129,29 @@ class CinnabatApplet extends Applet.IconApplet {
     async _choose(action, id = null) {
         if (!this._controller || this._controller.busy || this._handlingSelection)
             return;
-        if (action === 'profile' && this._controller.state?.override &&
-            id === this._profiles.activeId)
-            return;
         this._handlingSelection = true;
         this._settingsError = null;
         try {
-            if (action !== 'full') {
-                this._store.setActive(id);
-                this._loadProfiles(false);
+            if (action === 'profile') {
+                if (id !== this._profiles.activeId) {
+                    this._store.setActive(id);
+                    this._loadProfiles(false);
+                }
+                this._releasedWithStoreError = false;
+                this._controller.profile = this._activeProfile();
             }
-            this._controller.profile = this._activeProfile();
             await this._controller.apply(action);
+            if (action === 'default' && !this._controller.error && !this._controller.state) {
+                this._controller.profile = null;
+                try {
+                    this._store.setActive(null);
+                    this._releasedWithStoreError = false;
+                    this._loadProfiles(false);
+                } catch (error) {
+                    this._releasedWithStoreError = true;
+                    this._storeError = `Ladesteuerung zurückgegeben. Profilauswahl konnte nicht gespeichert werden. ${error.message}`;
+                }
+            }
         } catch (error) {
             this._storeError = error.message;
         } finally {
@@ -150,10 +165,7 @@ class CinnabatApplet extends Applet.IconApplet {
 
     _openSettings() {
         try {
-            const directory = this._metadata.path ?? GLib.build_filenamev([
-                GLib.get_user_data_dir(), 'cinnamon', 'applets', this._metadata.uuid,
-            ]);
-            const file = GLib.build_filenamev([directory, 'settings.py']);
+            const file = GLib.build_filenamev([this._appletDirectory, 'settings.py']);
             const child = Gio.Subprocess.new(['/usr/bin/python3', file], Gio.SubprocessFlags.NONE);
             this._settingsError = null;
             child.wait_check_async(null, (process, result) => {
@@ -173,7 +185,7 @@ class CinnabatApplet extends Applet.IconApplet {
     }
 
     _render() {
-        const profile = this._activeProfile();
+        const profile = this._releasedWithStoreError ? null : this._activeProfile();
         const controller = this._controller;
         const snapshot = controller?.snapshot ?? {};
         const battery = snapshot.battery;
@@ -205,7 +217,7 @@ class CinnabatApplet extends Applet.IconApplet {
         const actual = battery?.raw ?? (battery?.owner === true ? battery.preset : null);
         if (desired && actual && !override && !controller?.busy &&
             (desired.start !== actual.start || desired.stop !== actual.stop))
-            status.push('Die Profilregel ist derzeit nicht wirksam.');
+            status.push('Die ausgewählte Profilregel ist nicht wirksam. Zur Wiederholung das Profil erneut wählen.');
         const heading = override ? `Load to 100% · danach ${selected}` : selected;
         const tooltip = [
             heading, live,
@@ -224,7 +236,7 @@ class CinnabatApplet extends Applet.IconApplet {
         }
         this._fullItem.setSensitive(Boolean(controller) && !controller.busy && !controller.issue);
         this._defaultItem.setOrnament(PopupMenu.OrnamentType.DOT, !profile && !override);
-        this._defaultItem.setSensitive(Boolean(controller) && !controller.busy && !this._storeError);
+        this._defaultItem.setSensitive(Boolean(controller) && !controller.busy);
     }
 
     on_applet_clicked() {

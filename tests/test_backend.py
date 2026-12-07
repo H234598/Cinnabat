@@ -69,16 +69,41 @@ class TransactionTests(unittest.TestCase):
         def changed_pair(index, value):
             self.live[:] = [19, 97]
 
-        with self.assertRaisesRegex(thresholds.ThresholdError, "Unexpected live"):
+        with self.assertRaisesRegex(thresholds.ThresholdError, "last confirmed state"):
             thresholds.update_pair(self.read, changed_pair, (20, 40), (70, 80))
         self.assertEqual(self.live, [19, 97])
 
+    def test_never_rolls_back_unconfirmed_second_write_even_if_it_equals_target(self):
+        def interference(index, value):
+            if index == 0:
+                self.live[0] = 70
+                raise OSError("the second register changed without confirmation")
+            self.write(index, value)
+
+        with self.assertRaisesRegex(thresholds.ThresholdError, "last confirmed state"):
+            thresholds.update_pair(self.read, interference, (20, 40), (70, 80))
+        self.assertEqual(self.live, [70, 80])
+        self.assertEqual(self.steps, [(1, 80)])
+
+    def test_ownership_loss_stops_the_write_and_rollback(self):
+        def verify():
+            if self.steps:
+                raise thresholds.ThresholdError("UPower took ownership")
+
+        with self.assertRaisesRegex(thresholds.ThresholdError, "could not be restored"):
+            thresholds.update_pair(self.read, self.write, (20, 40), (70, 80), verify)
+        self.assertEqual(self.live, [20, 80])
+        self.assertEqual(self.steps, [(1, 80)])
+
     def test_invalid_args_cannot_enter_writer(self):
         with patch.object(thresholds, "write_battery") as writer:
-            for args in (["../BAT1", "0", "100", "40", "80"],
-                         ["BAT1", "0", "100", "100", "80"],
-                         ["BAT1", "0", "100", "00", "80"],
-                         ["BAT1", "0", "100", "40", "101"]):
+            identity = [":1.2", "b" * 64]
+            for args in (["../BAT1", *identity, "0", "100", "40", "80"],
+                         ["BAT1", *identity, "0", "100", "100", "80"],
+                         ["BAT1", *identity, "0", "100", "00", "80"],
+                         ["BAT1", *identity, "0", "100", "40", "101"],
+                         ["BAT1", "org.freedesktop.UPower", identity[1], "0", "100", "40", "80"],
+                         ["BAT1", identity[0], "wrong", "0", "100", "40", "80"]):
                 with self.subTest(args=args), self.assertRaises(thresholds.ThresholdError):
                     thresholds.main(args)
             writer.assert_not_called()

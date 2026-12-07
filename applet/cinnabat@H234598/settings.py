@@ -34,6 +34,10 @@ def valid_profile(profile):
             and profile["start"] < profile["stop"])
 
 
+class ProfileConflict(ValueError):
+    """A concurrent field merge conflicts with the start/stop ordering rule."""
+
+
 def read_state():
     path = config_dir() / "profiles.json"
     try:
@@ -88,6 +92,12 @@ def merge_profile_intents(base, desired, latest):
                                if profile_id not in desired_ids)
     if merged["activeId"] not in current:
         merged["activeId"] = None
+    for profile in merged["profiles"]:
+        if not valid_profile(profile):
+            raise ProfileConflict(
+                f"Das Profil „{profile.get('name', 'ohne Namen')}“ wurde parallel so geändert, "
+                "dass die Startgrenze nicht mehr unter der Stoppgrenze liegt. "
+                "Lade die gespeicherten Profile neu und wiederhole deine Änderung.")
     return merged
 
 
@@ -178,22 +188,21 @@ class SettingsWindow(Gtk.Window):
         actions.pack_start(self.delete_button, True, True, 0)
 
         right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        content.pack_start(right, True, True, 0)
         self.name_entry = Gtk.Entry()
         self.name_entry.set_placeholder_text("Profilname")
         self.name_entry.connect("changed", self._save_fields)
         right.pack_start(self._field("Profilname", self.name_entry), False, False, 0)
         self.start_scale = self._scale(0, 99)
         self.start_scale.connect("value-changed", self._save_fields)
-        right.pack_start(self._field("Laden beginnen bei", self.start_scale, "%"), False, False, 0)
+        right.pack_start(self._field("Laden beginnen bei (%)", self.start_scale), False, False, 0)
         self.stop_scale = self._scale(1, 100)
         self.stop_scale.connect("value-changed", self._save_fields)
-        right.pack_start(self._field("Laden beenden bei", self.stop_scale, "%"), False, False, 0)
+        right.pack_start(self._field("Laden beenden bei (%)", self.stop_scale), False, False, 0)
         self.enabled_switch = Gtk.Switch()
         self.enabled_switch.set_halign(Gtk.Align.START)
         self.enabled_switch.connect("notify::active", self._save_fields)
         right.pack_start(self._field("Ladegrenzen anwenden", self.enabled_switch,
-            "Wenn ausgeschaltet, setzt dieses Profil keine eigenen Ladeschwellen."), False, False, 0)
+            "Wenn ausgeschaltet, hebt dieses Profil eigene Ladeschwellen auf; bis 100 % ist Laden möglich, sofern die Akku-Steuerung das unterstützt."), False, False, 0)
         self.match_switch = Gtk.Switch()
         self.match_switch.set_halign(Gtk.Align.START)
         self.match_switch.connect("notify::active", self._save_fields)
@@ -203,18 +212,34 @@ class SettingsWindow(Gtk.Window):
         self.message.set_xalign(0)
         self.message.set_line_wrap(True)
         right.pack_start(self.message, False, False, 0)
+        self.reload_button = Gtk.Button.new_with_label("Gespeicherte Profile neu laden")
+        self.reload_button.set_no_show_all(True)
+        self.reload_button.connect("clicked", self._reload_profiles)
+        self.reload_button.hide()
+        right.pack_start(self.reload_button, False, False, 0)
 
         help_text = ("Die Startgrenze muss unter der Stoppgrenze liegen. Unterstützte Grenzwerte hängen vom Akku, "
                      "Treiber und Systemdienst ab. Gerätespezifische Grenzen kann Cinnabat hier nicht vorhersagen; "
                      "das Backend prüft sie beim Anwenden, und das Applet zeigt das Ergebnis an.\n\n"
                      "Zum vorübergehenden vollständigen Laden dient „Load to 100%“ im Applet-Menü. „System Default“ "
                      "gibt die Regelung an das System zurück. Liegt der Akku beim Absenken der Stoppgrenze bereits "
-                     "darüber, kann das System die Entladung stoppen; Cinnabat fordert keine aktive Entladung an.")
+                     "darüber, kann das System das Laden stoppen; Cinnabat fordert keine aktive Entladung an.")
+        help_expander = Gtk.Expander(label="Hilfe zu Ladegrenzen und Energieprofilen")
         help_label = Gtk.Label(label=help_text)
         help_label.set_xalign(0)
         help_label.set_line_wrap(True)
+        help_label.set_max_width_chars(72)
         help_label.get_style_context().add_class("dim-label")
-        root.pack_start(help_label, False, False, 0)
+        help_expander.add(help_label)
+        right.pack_start(help_expander, False, False, 0)
+
+        right_scroller = Gtk.ScrolledWindow()
+        right_scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        right_scroller.set_min_content_height(0)
+        right_scroller.set_max_content_height(450)
+        right_scroller.set_propagate_natural_height(False)
+        right_scroller.add(right)
+        content.pack_start(right_scroller, True, True, 0)
 
     @staticmethod
     def _field(title, widget, detail=None):
@@ -307,6 +332,31 @@ class SettingsWindow(Gtk.Window):
             self.state = latest
             self._base_state = copy.deepcopy(latest)
 
+    def _report_save_error(self, error):
+        if isinstance(error, ProfileConflict):
+            self.message.set_text(str(error))
+            self.reload_button.show()
+        else:
+            self.message.set_text("Speichern fehlgeschlagen: " + str(error))
+
+    def _reload_profiles(self, *_args):
+        try:
+            selected_id = self.current_id
+            self.state = read_state()
+            self._base_state = copy.deepcopy(self.state)
+            self.current_id = None
+            self._refresh_list()
+            self.reload_button.hide()
+            profile_id = next((p["id"] for p in self.state["profiles"]
+                               if p["id"] == selected_id), None)
+            if profile_id is None and self.state["profiles"]:
+                profile_id = self.state["profiles"][0]["id"]
+            if profile_id:
+                self.select_profile(profile_id)
+            self.message.set_text("Gespeicherte Profile wurden neu geladen.")
+        except (OSError, ValueError) as error:
+            self.message.set_text("Profile konnten nicht neu geladen werden: " + str(error))
+
     def _save_fields(self, *_args):
         if self._building or not self.current_id:
             return
@@ -326,7 +376,7 @@ class SettingsWindow(Gtk.Window):
             self._refresh_list()
             self.message.set_text("Gespeichert.")
         except (OSError, ValueError) as error:
-            self.message.set_text("Speichern fehlgeschlagen: " + str(error))
+            self._report_save_error(error)
 
     def _new_profile(self, *_args):
         profile = {"id": str(uuid.uuid4()), "name": "Neues Profil", "start": 75,
@@ -337,7 +387,7 @@ class SettingsWindow(Gtk.Window):
             self._refresh_list()
             self.select_profile(profile["id"])
         except (OSError, ValueError) as error:
-            self.message.set_text("Profil konnte nicht angelegt werden: " + str(error))
+            self._report_save_error(error)
 
     def _delete_profile(self, *_args):
         if len(self.state["profiles"]) <= 1:
@@ -352,7 +402,7 @@ class SettingsWindow(Gtk.Window):
             self._refresh_list()
             self.select_profile(self.state["profiles"][0]["id"])
         except (OSError, ValueError) as error:
-            self.message.set_text("Profil konnte nicht entfernt werden: " + str(error))
+            self._report_save_error(error)
 
 
 def main(argv):
