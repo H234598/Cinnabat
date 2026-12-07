@@ -31,6 +31,33 @@ function equalPair(a, b) {
     return Boolean(a && b && a.start === b.start && a.stop === b.stop);
 }
 
+function batteryBinding(battery) {
+    return {
+        token: battery.token, bootId: battery.bootId, serial: battery.serial,
+        serviceOwner: battery.serviceOwner, path: battery.path,
+    };
+}
+
+function validBinding(binding) {
+    return binding && ['token', 'bootId', 'serviceOwner', 'path']
+        .every(key => typeof binding[key] === 'string' && binding[key].length > 0) &&
+        typeof binding.serial === 'string';
+}
+
+function sameBinding(binding, battery) {
+    return validBinding(binding) && validBinding(battery) &&
+        Object.keys(binding).every(key => binding[key] === battery[key]);
+}
+
+function sameBattery(state, battery) {
+    const binding = state.binding;
+    if (!validBinding(binding) || !validBinding(battery) || state.identity !== battery.identity)
+        return false;
+    if (binding.bootId === battery.bootId)
+        return binding.token === battery.token;
+    return Boolean(binding.serial && binding.serial === battery.serial);
+}
+
 function thresholds(name) {
     try {
         const base = `${SYSFS}/${name}/charge_control_`;
@@ -100,7 +127,7 @@ function batteryInfo(values, path, serviceOwner) {
     return {
         name, identity, raw: thresholds(name),
         capacity: values.Capacity,
-        path, serviceOwner, token, owner: values.ChargeThresholdEnabled,
+        path, serviceOwner, token, bootId, serial: values.Serial ?? '', owner: values.ChargeThresholdEnabled,
         nativeSupported: values.ChargeThresholdSupported === true &&
             (values.ChargeThresholdSettingsSupported & 3) === 3,
         preset: validPair(preset) ? preset : null,
@@ -218,8 +245,9 @@ var StateJournal = class StateJournal {
         if (!GLib.file_test(this._path, GLib.FileTest.EXISTS))
             return null;
         const value = JSON.parse(readFile(this._path));
-        if (value.version !== 1 || typeof value.identity !== 'string' ||
+        if (![1, 2].includes(value.version) || typeof value.identity !== 'string' ||
             !validPair(value.baseline) || !validPair(value.applied) ||
+            (value.version === 2 && !validBinding(value.binding)) ||
             (value.owner !== undefined && typeof value.owner !== 'boolean') ||
             typeof value.override !== 'boolean' ||
             (value.pending && (!validPair(value.pending.target) ||
@@ -304,7 +332,6 @@ var PowerController = class PowerController {
         this._monitor = dependencies.monitor ?? new PowerMonitor();
         this._journal = dependencies.journal ?? new StateJournal();
         this._writer = dependencies.writer ?? writeThresholds;
-        this._usesSystemWriter = !dependencies.writer;
         this._toolsAvailable = Boolean(dependencies.writer) ||
             [HELPER, PKEXEC].every(path => GLib.file_test(path, GLib.FileTest.IS_EXECUTABLE));
         try {
@@ -328,7 +355,7 @@ var PowerController = class PowerController {
             return this.snapshot.issue;
         if (!battery)
             return 'Akkudaten werden gelesen.';
-        if (this.state && this.state.identity !== battery.identity)
+        if (this.state && !sameBinding(this.state.binding, battery))
             return 'Akku oder Systemstart stimmt mit dem Ladeprotokoll nicht überein. Siehe „Wiederherstellung“ in der Anleitung.';
         if (this.state && (!equalPair(battery.raw, this.state.applied) ||
             battery.owner !== this.state.owner))
@@ -339,7 +366,7 @@ var PowerController = class PowerController {
             return 'Die Zuständigkeit für die Ladegrenzen ist unbekannt.';
         if (!battery.raw)
             return 'Der Treiber bietet keine zwei lesbaren Ladegrenzen.';
-        if (this._usesSystemWriter && !battery.token)
+        if (!validBinding(battery))
             return 'Die aktuelle Akku-Identität konnte nicht bestätigt werden.';
         if (!this._toolsAvailable && !battery.nativeSupported)
             return 'Der Ladegrenzen-Helfer oder Polkit ist nicht installiert.';
@@ -351,10 +378,24 @@ var PowerController = class PowerController {
         this.state = state;
     }
 
-    _recoverPending() {
+    _acceptSnapshot(snapshot) {
+        this.snapshot = snapshot;
+        if (!snapshot.profile)
+            this._lastCoupledAttempt = null;
+    }
+
+    _recoverState() {
         const state = this.state;
         const battery = this.snapshot.battery;
-        if (!state?.pending || !battery || battery.identity !== state.identity)
+        if (!state || !battery || !sameBattery(state, battery))
+            return;
+        if (!state.pending) {
+            if (!sameBinding(state.binding, battery) && state.binding.serial &&
+                state.binding.serial === battery.serial && battery.owner === state.owner && equalPair(battery.raw, state.applied))
+                this._save({ ...state, binding: batteryBinding(battery) });
+            return;
+        }
+        if (!sameBinding(state.binding, battery))
             return;
         const { pending, ...previous } = state;
         if (battery.owner === pending.owner && equalPair(battery.raw, pending.target)) {
@@ -369,13 +410,13 @@ var PowerController = class PowerController {
     async _write(state, pending, operation) {
         this._save({ ...state, pending });
         await operation();
-        this.snapshot = await this._monitor.read();
+        this._acceptSnapshot(await this._monitor.read());
         const actual = this.snapshot.battery;
-        if (actual?.identity !== state.identity || actual.owner !== pending.owner ||
+        if (!sameBinding(state.binding, actual) || actual.owner !== pending.owner ||
             !equalPair(actual.raw, pending.target))
             throw new Error('Der Akku konnte die wirksamen Ladegrenzen oder ihre Zuständigkeit nicht bestätigen.');
         const committed = {
-            version: 1, identity: state.identity, baseline: state.baseline,
+            version: 2, identity: state.identity, binding: state.binding, baseline: state.baseline,
             applied: pending.target, owner: pending.owner, override: pending.override,
         };
         this._save(pending.release ? null : committed);
@@ -383,10 +424,10 @@ var PowerController = class PowerController {
     }
 
     async _restoreNative(previous) {
-        this.snapshot = await this._monitor.read();
-        this._recoverPending();
+        this._acceptSnapshot(await this._monitor.read());
+        this._recoverState();
         const battery = this.snapshot.battery;
-        if (!battery || battery.identity !== previous.identity || !battery.nativeSupported ||
+        if (!sameBinding(previous.binding, battery) || !battery.nativeSupported ||
             battery.owner !== false || this.state?.pending || !equalPair(battery.raw, FULL) ||
             !equalPair(this.state?.applied, FULL) || !equalPair(battery.preset, previous.applied))
             throw new Error('Der Treiber meldet keinen eindeutig wiederherstellbaren UPower-Zustand.');
@@ -402,10 +443,10 @@ var PowerController = class PowerController {
         const previousProfile = this.snapshot.profile;
         const previousBattery = this.snapshot.battery;
         try {
-            this.snapshot = await this._reading;
+            this._acceptSnapshot(await this._reading);
             if (this._closed)
                 return;
-            this._recoverPending();
+            this._recoverState();
             this.readError = null;
         } catch (error) {
             this.readError = error.message;
@@ -439,7 +480,7 @@ var PowerController = class PowerController {
         }
     }
 
-    async apply(action) {
+    async apply(action, requestedProfile = this.profile) {
         if (this._closed || this.busy)
             return;
         this.error = null;
@@ -456,32 +497,33 @@ var PowerController = class PowerController {
             }
             if (this._closed)
                 return;
-            this.snapshot = await this._monitor.read();
+            this._acceptSnapshot(await this._monitor.read());
             this.readError = null;
             if (this._closed)
                 return;
-            this._recoverPending();
+            this._recoverState();
             let battery = this.snapshot.battery;
             if (this._journalError)
                 throw new Error(`${this._journalError} Siehe „Wiederherstellung“ in der Anleitung.`);
             if (action === 'default' && !this.state)
-                return;
+                return true;
             if (action === 'default' && !this._journalError && battery &&
-                this.state.identity === battery.identity &&
+                !this.state.pending && sameBattery(this.state, battery) &&
                 ((battery.owner === false && equalPair(battery.raw, this.state.baseline)) ||
                     (!this.state.owner && battery.owner === true && equalPair(battery.raw, battery.preset)))) {
                 this._save(null);
-                return;
+                return true;
             }
-            const desired = action === 'profile' ? profileTarget(this.profile, this.snapshot.profile) : null;
+            const desired = action === 'profile' ? profileTarget(requestedProfile, this.snapshot.profile) : null;
             if (!this.state && desired && battery && this.issue &&
                 (equalPair(battery.raw, desired) || (battery.owner === true && !battery.raw &&
                     equalPair(battery.preset, desired))))
-                return;
+                return true;
             if (this.issue)
                 throw new Error(this.issue);
             let state = this.state ?? {
-                version: 1, identity: battery.identity, baseline: battery.raw,
+                version: 2, identity: battery.identity, binding: batteryBinding(battery),
+                baseline: battery.raw,
                 applied: battery.raw, owner: false, override: false,
             };
             const target = action === 'full' ? FULL : action === 'default' ?
@@ -501,7 +543,7 @@ var PowerController = class PowerController {
                             () => this._monitor.enable(battery, false));
                         if (override)
                             this._wasFull = false;
-                        return;
+                        return true;
                     }
                     const previous = state;
                     state = await this._write(state, {
@@ -514,7 +556,7 @@ var PowerController = class PowerController {
                     equalPair(state.baseline, FULL) && equalPair(target, battery.preset)) {
                     await this._write(state, { target, owner: true, override, release },
                         () => this._monitor.enable(battery, true));
-                    return;
+                    return true;
                 }
                 if (!this._toolsAvailable)
                     throw new Error('Für diese Ladegrenzen wird der Cinnabat-Helfer benötigt.');
@@ -525,6 +567,7 @@ var PowerController = class PowerController {
             }
             if (action === 'full')
                 this._wasFull = false;
+            return true;
         } catch (error) {
             this.error = error.message;
             if (restoreNative) {
@@ -535,6 +578,7 @@ var PowerController = class PowerController {
                     this.error += ` Wiederherstellung fehlgeschlagen. ${restoreError.message}`;
                 }
             }
+            return false;
         } finally {
             this.busy = false;
             if (!this._closed)

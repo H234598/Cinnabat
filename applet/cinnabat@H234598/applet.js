@@ -73,8 +73,8 @@ class CinnabatApplet extends Applet.IconApplet {
                 this._buildMenu();
             if (this._controller) {
                 const profile = this._activeProfile();
-                this._controller.profile = profile;
-                if (reconcile && previous !== JSON.stringify(profile))
+                this._controller.profile = this._selectionError ? null : profile;
+                if (reconcile && !this._selectionError && previous !== JSON.stringify(profile))
                     this._pendingReconcile = true;
                 this._reconcileProfile();
             }
@@ -90,7 +90,7 @@ class CinnabatApplet extends Applet.IconApplet {
 
     _reconcileProfile() {
         const controller = this._controller;
-        if (!this._pendingReconcile || !controller || controller.busy ||
+        if (!this._pendingReconcile || this._selectionError || !controller || controller.busy ||
             this._handlingSelection || this._removed)
             return;
         this._pendingReconcile = false;
@@ -133,15 +133,29 @@ class CinnabatApplet extends Applet.IconApplet {
         this._settingsError = null;
         try {
             if (action === 'profile') {
-                if (id !== this._profiles.activeId) {
-                    this._store.setActive(id);
+                const requested = this._profiles.profiles.find(profile => profile.id === id);
+                if (!requested)
+                    return;
+                if (!await this._controller.apply(action, requested))
+                    return;
+                try {
+                    if (id !== this._profiles.activeId)
+                        this._store.setActive(id);
+                    this._releasedWithStoreError = false;
+                    this._selectionError = null;
                     this._loadProfiles(false);
+                    if (this._storeError || this._profiles.activeId !== id)
+                        throw new Error(this._storeError ?? 'Die gespeicherte Auswahl konnte nicht bestätigt werden.');
+                    this._controller.profile = this._activeProfile();
+                } catch (error) {
+                    this._controller.profile = null;
+                    this._selectionError = `Die Grenzen von „${requested.name}“ sind wirksam. Die bisherige Profilauswahl bleibt gespeichert. ${error.message}`;
                 }
-                this._releasedWithStoreError = false;
-                this._controller.profile = this._activeProfile();
+                return;
             }
-            await this._controller.apply(action);
-            if (action === 'default' && !this._controller.error && !this._controller.state) {
+            const accepted = await this._controller.apply(action);
+            if (action === 'default' && accepted && !this._controller.state) {
+                this._selectionError = null;
                 this._controller.profile = null;
                 try {
                     this._store.setActive(null);
@@ -209,7 +223,7 @@ class CinnabatApplet extends Applet.IconApplet {
         if (!battery?.raw && battery?.owner && battery?.preset)
             live = `UPower meldet aktive Ladegrenzen ${limitsText(battery.preset)}`;
         const status = [
-            this._settingsError, this._storeError, this._powerError,
+            this._settingsError, this._storeError, this._selectionError, this._powerError,
             controller?.error, controller?.readError, controller?.issue, profileIssue,
         ].filter((line, index, lines) => line && lines.indexOf(line) === index);
         if (controller?.busy)

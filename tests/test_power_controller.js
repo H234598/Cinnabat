@@ -8,6 +8,11 @@ const preset = { start: 75, stop: 80 };
 const custom = { start: 30, stop: 65 };
 const selected = { ...preset, enabled: true, matchPowerSaver: false };
 
+const binding = {
+    token: 'test-token', bootId: 'test-boot', serial: 'test-serial',
+    serviceOwner: ':1.23', path: '/test/battery',
+};
+
 function check(condition, message) {
     if (!condition)
         throw new Error(message);
@@ -16,7 +21,7 @@ function check(condition, message) {
 function fixture(options = {}) {
     const snapshot = {
         battery: {
-            name: 'CMB1', identity: 'serial-checked', raw: options.baseline ?? full,
+            ...binding, name: 'CMB1', identity: 'serial-checked', raw: options.baseline ?? full,
             owner: options.owner ?? false, preset, nativeSupported: options.native ?? false,
         },
         profile: 'balanced', onAC: false, state: 2, percentage: 80,
@@ -111,7 +116,7 @@ async function test() {
         const { controller, snapshot, operations, dependencies } = fixture({
             baseline: preset,
             state: {
-                version: 1, identity: 'serial-checked', baseline: full, applied: full,
+                version: 2, binding: { ...binding }, identity: 'serial-checked', baseline: full, applied: full,
                 owner: false, override: false, pending: {
                     target: preset, owner: false, override: false, release: false,
                 },
@@ -179,7 +184,7 @@ async function test() {
     {
         const { controller, operations } = fixture({
             state: {
-                version: 1, identity: 'serial-checked', baseline: full, applied: preset,
+                version: 2, binding: { ...binding }, identity: 'serial-checked', baseline: full, applied: preset,
                 owner: true, override: false,
             },
         });
@@ -191,7 +196,7 @@ async function test() {
         const { controller, operations } = fixture({
             baseline: { start: 0, stop: 80 },
             state: {
-                version: 1, identity: 'serial-checked', baseline: full, applied: full,
+                version: 2, binding: { ...binding }, identity: 'serial-checked', baseline: full, applied: full,
                 owner: false, override: false, pending: {
                     target: preset, owner: false, override: false, release: false,
                 },
@@ -254,7 +259,64 @@ async function test() {
             'Device reads bind the enumerating service instance');
     }
 
-    print('12 Cinnabat controller scenarios passed');
+    for (const changed of [{ token: 'replacement-token' }, { serviceOwner: ':1.55' }]) {
+        const { snapshot, operations, dependencies } = fixture();
+        snapshot.battery.serial = '';
+        const writer = dependencies.writer;
+        const controller = new PowerController(() => {}, {
+            ...dependencies, writer: async (...args) => {
+                await writer(...args);
+                Object.assign(snapshot.battery, changed);
+            },
+        });
+        check(!await controller.apply('profile', selected) && controller.state.pending,
+            'Do not confirm a write against a replacement battery or daemon');
+        const restarted = new PowerController(() => {}, dependencies);
+        await restarted.refresh();
+        check(restarted.state.pending && !await restarted.apply('default') && operations.length === 1,
+            'A pending journal must not rebind after replacement');
+    }
+    {
+        const { snapshot, operations, dependencies, controller } = fixture();
+        snapshot.battery.serial = '';
+        await controller.apply('profile', selected);
+        snapshot.battery.token = 'replacement-token';
+        const restarted = new PowerController(() => {}, dependencies);
+        check(!await restarted.apply('default') && operations.length === 1,
+            'A same-boot serial-less replacement cannot inherit a committed baseline');
+    }
+    {
+        const { snapshot, operations, dependencies, controller } = fixture();
+        await controller.apply('profile', selected);
+        Object.assign(snapshot.battery, { bootId: 'new-boot', token: 'new-token', serviceOwner: ':1.25' });
+        const restarted = new PowerController(() => {}, dependencies);
+        await restarted.refresh();
+        check(restarted.state.binding.token === 'new-token' && await restarted.apply('default') &&
+            operations.length === 2, 'A verified stable serial and retained live state rebind a committed journal');
+    }
+    {
+        const { snapshot, operations, dependencies, controller } = fixture();
+        controller.profile = { ...selected, matchPowerSaver: true };
+        await controller.apply('profile');
+        snapshot.profile = 'power-saver';
+        const read = dependencies.monitor.read;
+        let reads = 0;
+        dependencies.monitor.read = async () => {
+            const current = await read();
+            if (++reads === 2)
+                current.profile = null;
+            return current;
+        };
+        await controller.refresh();
+        check(controller.error && operations.length === 0, 'Fresh apply read reports transient PPD failure');
+        await controller.refresh();
+        check(!controller.error && operations.length === 1 && snapshot.battery.raw.stop === 80,
+            'Returning to the same mode after the outage triggers a single retry');
+        await controller.refresh();
+        check(operations.length === 1, 'Do not retry after confirming the correct thresholds');
+    }
+
+    print('17 Cinnabat controller scenarios passed');
 }
 
 const loop = new GLib.MainLoop(null, false);

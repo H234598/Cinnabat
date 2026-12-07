@@ -36,7 +36,7 @@ Open **Einstellungen** (Settings) from the panel menu. Add a profile, give it a 
 - **Load to 100%** temporarily allows a full charge. The previous charging profile resumes when a full battery is confirmed on external power. Selecting a profile or **System Default** also ends the temporary override.
 - **System Default** returns control to the system. Cinnabat restores the previously recorded threshold pair, or disables the UPower preset that Cinnabat itself enabled. The applet checks the observed values before returning control.
 
-When another program manages charge thresholds, settle which program should control them before selecting a Cinnabat profile. If Cinnabat detects that thresholds changed externally while it was managing them, it reports the conflict. Thresholds can outlive the applet process or a reboot, depending on the driver and firmware. Select **System Default** and confirm restoration before removing the applet or helper.
+Use Cinnabat as the sole charge-limit manager for the battery. The menu marks the selected profile after its rule has been confirmed. If the hardware changed successfully but the selection could not be saved, the panel shows the observed limits and the storage error. If Cinnabat detects that thresholds changed externally while it was managing them, it reports the conflict. Thresholds can outlive the applet process or a reboot, depending on the driver and firmware. Select **System Default** and confirm restoration before removing the applet or helper.
 
 ## Compatibility
 
@@ -51,9 +51,9 @@ See the [UPower device interface](https://upower.freedesktop.org/docs/Device.htm
 
 ## Recover an interrupted threshold change
 
-Start with **System Default**. Cinnabat restores an earlier pair when the battery identity and live thresholds agree with the recorded state. If an interrupted change leaves an ambiguous threshold pair or the battery identity cannot be verified after reboot, Cinnabat reports the conflict and leaves the observed values in place.
+Start with **System Default**. Cinnabat restores an earlier pair when the battery identity and live thresholds agree with the recorded state. If an interrupted change leaves an ambiguous threshold pair or the battery identity cannot be verified after reboot, Cinnabat reports the conflict and leaves the observed values in place. A journal without a confirmed device identity also requires manual recovery.
 
-If the optional helper is installed, an administrator can use its read-only inspection command with the actual Linux battery name. It reports the current UPower instance, a device token, and the two live thresholds. Keep the saved threshold journal at `${XDG_CONFIG_HOME:-$HOME/.config}/cinnabat/threshold-state.json` available when determining which values to restore.
+Remove Cinnabat from the Cinnamon panel before manually restoring the thresholds, so its polling and automatic rules stop. If the optional helper is installed, an administrator can use its read-only inspection command with the actual Linux battery name. It reports the current UPower instance, a device token, and the two live thresholds. Keep the saved threshold journal at `${XDG_CONFIG_HOME:-$HOME/.config}/cinnabat/threshold-state.json` available when determining which values to restore.
 
 ```sh
 /usr/local/libexec/cinnabat-thresholds --inspect "${battery:?Set the Linux battery name}"
@@ -67,7 +67,7 @@ pkexec --disable-internal-agent /usr/local/libexec/cinnabat-thresholds \
   "${observed_start:?}" "${observed_stop:?}" "${confirmed_start:?}" "${confirmed_stop:?}"
 ```
 
-Read back the result. If it matches, move the previous journal to a backup name before reloading the applet, so it remains available for diagnosis without being reused. When inspection cannot confirm the battery or UPower owns the active limits, recover through the system tool that manages the limits. UPower’s interface does not provide an atomic compare-and-set operation, so run Cinnabat as the sole charge-limit manager for the battery.
+Read back the result. If it matches, move the previous journal to a backup name, then add Cinnabat to the panel again. The backup remains available for diagnosis. When inspection cannot confirm the battery or UPower owns the active limits, recover through the system tool that manages the limits. UPower’s interface does not provide an atomic compare-and-set operation.
 
 ## Remove
 

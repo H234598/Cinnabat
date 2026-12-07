@@ -20,16 +20,20 @@ vm.runInNewContext(`${source}\nthis.choose = CinnabatApplet.prototype._choose;`,
 async function test() {
     const performed = [];
     let saveAttempts = 0;
-    const profile = { id: 'existing' };
+    let accepted = true;
+    const profile = { id: 'existing', name: 'Existing' };
+    const other = { id: 'other', name: 'Other' };
     const applet = {
         _controller: {
             state: { override: true },
-            async apply(action) {
-                performed.push(action);
-                this.state = null;
+            async apply(action, requested = null) {
+                performed.push([action, requested?.id ?? null]);
+                if (accepted)
+                    this.state = null;
+                return accepted;
             },
         },
-        _profiles: { activeId: profile.id },
+        _profiles: { activeId: profile.id, profiles: [profile, other] },
         _store: {
             setActive() {
                 saveAttempts++;
@@ -37,23 +41,37 @@ async function test() {
             },
         },
         _activeProfile: () => profile,
+        _loadProfiles() {},
         _render() {},
         _reconcileProfile() {},
     };
 
     await sandbox.choose.call(applet, 'profile', profile.id);
-    assert.deepEqual(performed, ['profile']);
+    assert.deepEqual(performed, [['profile', 'existing']]);
     assert.equal(saveAttempts, 0, 'Reselecting the existing profile cancels the override without rewriting the store');
 
     applet._controller.state = { override: true };
     await sandbox.choose.call(applet, 'default');
-    assert.deepEqual(performed, ['profile', 'default']);
+    assert.deepEqual(performed.at(-1), ['default', null]);
     assert.equal(applet._controller.state, null);
     assert.equal(saveAttempts, 1, 'Default calls the hardware path before writing the store');
     assert.match(applet._storeError, /Ladesteuerung zurückgegeben/);
     assert.equal(applet._releasedWithStoreError, true);
 
-    console.log('2 Cinnabat menu scenarios passed');
+    accepted = false;
+    await sandbox.choose.call(applet, 'profile', other.id);
+    assert.deepEqual(performed.at(-1), ['profile', 'other']);
+    assert.equal(saveAttempts, 1, 'A failed application leaves the previous selection unchanged');
+    assert.equal(applet._profiles.activeId, profile.id);
+
+    accepted = true;
+    await sandbox.choose.call(applet, 'profile', other.id);
+    assert.equal(saveAttempts, 2, 'A verified application attempts to save the profile selection');
+    assert.equal(applet._profiles.activeId, profile.id);
+    assert.match(applet._selectionError, /„Other“ sind wirksam/);
+    assert.equal(applet._controller.profile, null, 'Suppress automatic profile rules until the discrepancy is resolved');
+
+    console.log('4 Cinnabat menu scenarios passed');
 }
 
 test().catch(error => {
