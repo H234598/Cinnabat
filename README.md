@@ -6,6 +6,27 @@ Cinnabat is a Cinnamon panel applet for notebook battery charging. Pick a chargi
 
 You need a Linux desktop running Cinnamon, Python 3 with PyGObject and GTK 3, and UPower for battery information. The kernel driver determines which charging controls are available. The applet and its profile editor can run without the privileged helper.
 
+### Fedora 45 RPM
+
+Download the applet RPM and `SHA256SUMS` from the [release](https://github.com/H234598/Cinnabat/releases/tag/v0.1.0). Run the checksum command in the download directory to verify the applet.
+
+```sh
+sha256sum --ignore-missing --check SHA256SUMS
+sudo dnf install ./cinnabat-0.1.0-1.fc45.noarch.rpm
+```
+
+Open **System Settings → Applets** in Cinnamon, select **Cinnabat**, and add it to a panel. Cinnabat supports one instance per session. This release targets Cinnamon 6.8.
+
+If you already installed a user copy, Cinnamon gives it priority. Select **System Default**, verify that system control has resumed, and remove the applet from the panel. Move the user copy out of the Cinnamon applet directory before adding the packaged applet. If you also installed the helper manually, remove its files using the manual removal instructions before installing the RPM helper. The profiles are kept in your configuration directory.
+
+For custom thresholds, download the optional helper RPM from the same release, verify its checksum with the command above, and install it. Its PolicyKit action requires authentication by an administrator.
+
+```sh
+sudo dnf install ./cinnabat-helper-0.1.0-1.fc45.noarch.rpm
+```
+
+### Manual installation
+
 From the root of a checked-out copy of this repository, copy the applet to your user data directory.
 
 ```sh
@@ -16,9 +37,9 @@ cp -R applet/cinnabat@H234598 "$applets_dir/"
 
 Open **System Settings → Applets** in Cinnamon, select **Cinnabat**, and add it to a panel. Cinnabat supports one instance per session. This release targets Cinnamon 6.8.
 
-### Enable custom thresholds
+### Enable custom thresholds for the manual installation
 
-Install the optional helper to apply a pair of thresholds different from the UPower preset. This step requires Python 3.9 or later with PyGObject and Gio, administrator access, and a desktop PolicyKit authentication agent. The helper is installed in a fixed, root-controlled location. Run these commands from a trusted copy of the release.
+Install the optional helper to apply a pair of thresholds different from the UPower preset. This step requires Python 3.9 or later with PyGObject and Gio, administrator access, and a desktop PolicyKit authentication agent. The helper is installed in a fixed, root-controlled location. If you have the Fedora helper RPM installed, switch to **System Default**, verify that system control has resumed, and remove that RPM before installing the manual helper. Both ways install the same PolicyKit action. Run these commands from a trusted copy of the release.
 
 ```sh
 sudo install -D -o root -g root -m 0755 backend/cinnabat-thresholds /usr/local/libexec/cinnabat-thresholds
@@ -56,16 +77,17 @@ Start with **System Default**. Cinnabat restores an earlier pair when the batter
 
 Remove every Cinnabat instance from the Cinnamon panel and restart the computer before manually restoring thresholds or moving the journal. Removal stops polling and new operations. The restart also ends requests that had already reached the privileged helper or UPower. Keep the applet removed during recovery and inspect the live values after restarting, since firmware or system services may have reset them.
 
-If the optional helper is installed, an administrator can use its read-only inspection command with the actual Linux battery name. It reports the current UPower instance, a device token, and the two live thresholds. Keep the saved threshold journal at `${XDG_CONFIG_HOME:-$HOME/.config}/cinnabat/threshold-state.json` available when determining which values to restore.
+If the optional helper is installed, use its read-only inspection command with the actual Linux battery name. The inspection command reports the current UPower instance, a device token, and the two live thresholds. Keep the saved threshold journal at `${XDG_CONFIG_HOME:-$HOME/.config}/cinnabat/threshold-state.json` available when determining which values to restore. The RPM helper is at `/usr/libexec/cinnabat-thresholds`. For a manual installation, set `helper=/usr/local/libexec/cinnabat-thresholds` instead.
 
 ```sh
-/usr/local/libexec/cinnabat-thresholds --inspect "${battery:?Set the Linux battery name}"
+helper=/usr/libexec/cinnabat-thresholds
+"$helper" --inspect "${battery:?Set the Linux battery name}"
 ```
 
 If inspection identifies the intended battery and its settings are unmanaged by UPower, the administrator can supply the newly inspected values and the independently confirmed target pair.
 
 ```sh
-pkexec --disable-internal-agent /usr/local/libexec/cinnabat-thresholds \
+pkexec --disable-internal-agent "$helper" \
   "${battery:?}" "${upower_owner:?}" "${device_token:?}" \
   "${observed_start:?}" "${observed_stop:?}" "${confirmed_start:?}" "${confirmed_stop:?}"
 ```
@@ -74,7 +96,13 @@ Read back the result. If it matches, move the previous journal to a backup name,
 
 ## Remove
 
-Select **System Default** and verify that the status shows that system control has resumed. Remove the applet in Cinnamon's Applets settings, then remove the files you installed.
+Select **System Default** and verify that the status shows that system control has resumed. Remove the applet in Cinnamon's Applets settings. For an RPM installation, remove the applet package. DNF also removes the helper if it is installed because the helper requires the applet.
+
+```sh
+sudo dnf remove cinnabat
+```
+
+For a manual installation, remove the files you installed.
 
 ```sh
 applets_dir="${XDG_DATA_HOME:-$HOME/.local/share}/cinnamon/applets"
@@ -82,7 +110,24 @@ rm -r -- "$applets_dir/cinnabat@H234598"
 sudo rm -f -- /usr/share/polkit-1/actions/org.cinnabat.set-thresholds.policy /usr/local/libexec/cinnabat-thresholds
 ```
 
-The last command applies if you installed the optional helper. The profiles are kept under `${XDG_CONFIG_HOME:-$HOME/.config}/cinnabat` so they can be used after reinstalling.
+The last command applies if you installed the optional helper manually. The profiles are kept under `${XDG_CONFIG_HOME:-$HOME/.config}/cinnabat` so they can be used after reinstalling.
+
+## Rebuild the Fedora RPMs
+
+Install `rpm-build` on Fedora 45. From the repository root, build as a regular user from the release tag.
+
+```sh
+ref=v0.1.0
+topdir="$(mktemp -d)"
+mkdir -p "$topdir/SOURCES" "$topdir/tmp"
+git archive --format=tar.gz --prefix=Cinnabat-0.1.0/ \
+  --output="$topdir/SOURCES/Cinnabat-0.1.0.tar.gz" "$ref"
+git show "$ref:packaging/cinnabat.spec" > "$topdir/cinnabat.spec"
+rpmbuild -ba --define "_topdir $topdir" --define "_tmppath $topdir/tmp" \
+  "$topdir/cinnabat.spec"
+```
+
+The binary packages are under `$topdir/RPMS/noarch`. The source package is under `$topdir/SRPMS`.
 
 ## License
 
