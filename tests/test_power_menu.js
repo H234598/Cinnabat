@@ -37,7 +37,7 @@ function testChargeLimit() {
         set_applet_tooltip(text) { tooltip = text; },
         _activeProfile: () => profile,
     };
-    const aboveLimit = /Akku 99 % · lädt nicht \(über der Ladegrenze von 75 %\)/;
+    const aboveLimit = /Akku 99 % · lädt nicht – AC Power \(über der Ladegrenze von 75 %\)/;
     const render = (snapshotChanges = {}, controllerChanges = {}) => {
         applet._controller = {
             snapshot: { ...snapshot, ...snapshotChanges },
@@ -60,9 +60,25 @@ function testChargeLimit() {
     for (const text of [menu, tooltip])
         assert.match(text, /Akku 99 % · lädt trotz Ladegrenze von 75 %/);
 
+    for (const onAC of [true, false, undefined]) {
+        render({ state: 2, onAC });
+        const expected = onAC ? 'Akku 99 % · entlädt – AC Power' : 'Akku 99 % · entlädt';
+        for (const text of [menu, tooltip])
+            assert.ok(text.split('\n').includes(expected), text);
+    }
+
+    for (const onAC of [false, undefined]) {
+        render({ state: 4, onAC });
+        for (const text of [menu, tooltip])
+            assert.ok(text.split('\n').includes('Akku 99 % · voll gemeldet'), text);
+        render({ state: 5, onAC });
+        for (const text of [menu, tooltip])
+            assert.ok(text.split('\n').includes('Akku 99 % · Laden steht aus'), text);
+    }
+
     for (const [snapshotChanges, controllerChanges] of [
-        [{ onAC: false }],
         [{ percentage: 75 }],
+        [{ percentage: 75, state: 5 }],
         [{ battery: { raw: { start: 60, stop: 80 }, owner: false } }],
         [{ battery: { raw: null, owner: true, preset: raw } }],
         [{}, { state: { override: true } }],
@@ -71,8 +87,10 @@ function testChargeLimit() {
         [{}, { issue: 'Battery binding mismatch' }],
     ]) {
         render(snapshotChanges, controllerChanges);
-        assert.doesNotMatch(menu, /über der Ladegrenze/);
-        assert.match(tooltip, /voll gemeldet/);
+        for (const text of [menu, tooltip]) {
+            assert.doesNotMatch(text, /über der Ladegrenze/);
+            assert.match(text, /Akku (75|99) % · lädt nicht – AC Power/);
+        }
     }
 
     render({}, { state: { override: true } });
