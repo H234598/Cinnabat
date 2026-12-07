@@ -234,10 +234,24 @@ class CinnabatApplet extends Applet.IconApplet {
         if (desired && actual && !override && !controller?.busy &&
             (desired.start !== actual.start || desired.stop !== actual.stop))
             status.push('Die ausgewählte Profilregel ist nicht wirksam. Zur Wiederholung das Profil erneut wählen.');
+        const charge = `Akku ${percentText(snapshot.percentage)}`;
+        const chargeState = STATE_LABELS[snapshot.state] ?? 'Zustand unbekannt';
+        let chargeLimit = null;
+        if (desired && battery?.raw && desired.start === battery.raw.start &&
+            desired.stop === battery.raw.stop && desired.stop < 100 &&
+            !override && !controller.busy && !controller.readError && !controller.issue &&
+            !this._selectionError && snapshot.onAC === true &&
+            Number.isFinite(snapshot.percentage) && snapshot.percentage > desired.stop &&
+            snapshot.percentage <= 100) {
+            if (snapshot.state === 4 || snapshot.state === 5)
+                chargeLimit = `${charge} · lädt nicht (über der Ladegrenze von ${desired.stop} %)`;
+            else if (snapshot.state === 1)
+                chargeLimit = `${charge} · lädt trotz Ladegrenze von ${desired.stop} %`;
+        }
         const heading = override ? `Load to 100% · danach ${selected}` : selected;
         const tooltip = [
             heading, live,
-            `Akku ${percentText(snapshot.percentage)} · ${STATE_LABELS[snapshot.state] ?? 'Zustand unbekannt'}`,
+            chargeLimit ?? `${charge} · ${chargeState}`,
             `Akku-Gesundheit ${battery?.capacity > 0 ? percentText(battery.capacity) : 'unbekannt'}`,
             `Systemlaufzeit ${uptimeText(snapshot.uptime)}`,
             ...status,
@@ -245,7 +259,7 @@ class CinnabatApplet extends Applet.IconApplet {
         this.set_applet_tooltip(tooltip.join('\n'));
         if (!this._statusItem)
             return;
-        this._statusItem.label.set_text([heading, live, ...status].join('\n'));
+        this._statusItem.label.set_text([heading, live, ...(chargeLimit ? [chargeLimit] : []), ...status].join('\n'));
         for (const [id, item] of this._items) {
             item.setOrnament(PopupMenu.OrnamentType.DOT, profile?.id === id);
             item.setSensitive(Boolean(controller) && !controller.busy && !this._storeError);

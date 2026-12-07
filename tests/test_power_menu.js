@@ -3,19 +3,82 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 
-const source = fs.readFileSync('applet/cinnabat@H234598/applet.js', 'utf8');
+const directory = 'applet/cinnabat@H234598';
+const power = { imports: { gi: {} } };
+vm.runInNewContext(fs.readFileSync(`${directory}/power.js`, 'utf8'), power);
+const source = fs.readFileSync(`${directory}/applet.js`, 'utf8');
 const sandbox = {
     imports: {
         gi: {},
         ui: {
             applet: { IconApplet: class {} },
+            popupMenu: { OrnamentType: { DOT: 1 } },
             extension: {
-                getCurrentExtension: () => ({ imports: { profileStore: {}, power: {} } }),
+                getCurrentExtension: () => ({ imports: { profileStore: {}, power } }),
             },
         },
     },
 };
-vm.runInNewContext(`${source}\nthis.choose = CinnabatApplet.prototype._choose;`, sandbox);
+vm.runInNewContext(`${source}\nthis.choose = CinnabatApplet.prototype._choose;
+this.render = CinnabatApplet.prototype._render;`, sandbox);
+
+function testChargeLimit() {
+    let menu;
+    let tooltip;
+    const raw = { start: 60, stop: 75 };
+    const profile = { id: 'desk', name: 'Desk', enabled: true, ...raw };
+    const snapshot = { battery: { raw, owner: false }, onAC: true, percentage: 99, state: 4 };
+    const button = { setSensitive() {}, setOrnament() {} };
+    const applet = {
+        _items: new Map(),
+        _fullItem: button,
+        _defaultItem: button,
+        _statusItem: { label: { set_text(text) { menu = text; } } },
+        set_applet_tooltip(text) { tooltip = text; },
+        _activeProfile: () => profile,
+    };
+    const aboveLimit = /Akku 99 % · lädt nicht \(über der Ladegrenze von 75 %\)/;
+    const render = (snapshotChanges = {}, controllerChanges = {}) => {
+        applet._controller = {
+            snapshot: { ...snapshot, ...snapshotChanges },
+            state: { override: false, applied: raw },
+            ...controllerChanges,
+        };
+        sandbox.render.call(applet);
+    };
+
+    render();
+    assert.match(menu, aboveLimit);
+    assert.match(tooltip, aboveLimit);
+    assert.doesNotMatch(tooltip, /voll gemeldet|UPower meldet aktive Ladegrenzen/);
+
+    render({ state: 5 });
+    assert.match(menu, aboveLimit);
+    assert.match(tooltip, aboveLimit);
+
+    render({ state: 1 });
+    for (const text of [menu, tooltip])
+        assert.match(text, /Akku 99 % · lädt trotz Ladegrenze von 75 %/);
+
+    for (const [snapshotChanges, controllerChanges] of [
+        [{ onAC: false }],
+        [{ percentage: 75 }],
+        [{ battery: { raw: { start: 60, stop: 80 }, owner: false } }],
+        [{ battery: { raw: null, owner: true, preset: raw } }],
+        [{}, { state: { override: true } }],
+        [{}, { busy: true }],
+        [{}, { readError: 'UPower read failed' }],
+        [{}, { issue: 'Battery binding mismatch' }],
+    ]) {
+        render(snapshotChanges, controllerChanges);
+        assert.doesNotMatch(menu, /über der Ladegrenze/);
+        assert.match(tooltip, /voll gemeldet/);
+    }
+
+    render({}, { state: { override: true } });
+    assert.match(menu, /Load to 100%/);
+    assert.match(tooltip, /Load to 100%/);
+}
 
 async function test() {
     const performed = [];
@@ -83,7 +146,8 @@ async function test() {
     await sandbox.choose.call(applet, 'profile', other.id);
     assert.equal(saved.length, 3, 'A removed applet does not persist an in-flight selection');
 
-    console.log('5 Cinnabat menu scenarios passed');
+    testChargeLimit();
+    console.log('Cinnabat menu selection and charge-limit scenarios passed');
 }
 
 test().catch(error => {
