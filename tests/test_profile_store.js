@@ -42,10 +42,13 @@ assert.deepEqual(JSON.parse(JSON.stringify(store.load())), {
         enabled: true, matchPowerSaver: false }],
 });
 
-store.setActive('standard');
+const confirmed = store.load().profiles[0];
+assert.throws(() => store.setActive('standard'), /bestätigte Laderegel fehlt/);
+store.setActive('standard', confirmed);
 store.setActive(null);
 assert.deepEqual(subprocessCalls.map(argv => Array.from(argv)), [
-    ['python3', path.join(appletDirectory, 'settings.py'), '--set-active', 'standard'],
+    ['python3', path.join(appletDirectory, 'settings.py'), '--set-active', 'standard',
+        '{"start":75,"stop":80,"enabled":true,"matchPowerSaver":false}'],
     ['python3', path.join(appletDirectory, 'settings.py'), '--set-active', ''],
 ]);
 

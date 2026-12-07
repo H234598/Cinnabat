@@ -38,10 +38,14 @@ function batteryBinding(battery) {
     };
 }
 
-function validBinding(binding) {
+function readableBinding(binding) {
     return binding && ['token', 'bootId', 'serviceOwner', 'path']
         .every(key => typeof binding[key] === 'string' && binding[key].length > 0) &&
         typeof binding.serial === 'string';
+}
+
+function validBinding(binding) {
+    return readableBinding(binding) && binding.serial.trim().length > 0;
 }
 
 function sameBinding(binding, battery) {
@@ -110,7 +114,8 @@ function batteryInfo(values, path, serviceOwner) {
         return null;
     let bootId = null;
     let token = null;
-    const device = [name, values.Vendor ?? '', values.Model ?? '', values.Serial ?? ''];
+    const serial = typeof values.Serial === 'string' ? values.Serial : '';
+    const device = [name, values.Vendor ?? '', values.Model ?? '', serial];
     try {
         bootId = readFile('/proc/sys/kernel/random/boot_id');
         const info = Gio.File.new_for_path(`${SYSFS}/${name}`)
@@ -122,12 +127,12 @@ function batteryInfo(values, path, serviceOwner) {
     }
     // Preserve the existing journal identity format.
     const identity = JSON.stringify([name, values.Vendor, values.Model, values.Serial,
-        values.Serial ? null : bootId]);
+        serial ? null : bootId]);
     const preset = { start: values.ChargeStartThreshold, stop: values.ChargeEndThreshold };
     return {
         name, identity, raw: thresholds(name),
         capacity: values.Capacity,
-        path, serviceOwner, token, bootId, serial: values.Serial ?? '', owner: values.ChargeThresholdEnabled,
+        path, serviceOwner, token, bootId, serial, owner: values.ChargeThresholdEnabled,
         nativeSupported: values.ChargeThresholdSupported === true &&
             (values.ChargeThresholdSettingsSupported & 3) === 3,
         preset: validPair(preset) ? preset : null,
@@ -165,7 +170,6 @@ var PowerMonitor = class PowerMonitor {
 
     async read() {
         const bus = this._bus;
-        const profilePromise = activeProfile(bus);
         let uptime = null;
         try {
             uptime = Number(readFile('/proc/uptime').split(' ')[0]);
@@ -175,17 +179,21 @@ var PowerMonitor = class PowerMonitor {
         let root;
         let display;
         let paths;
+        const readOwner = async () => {
+            const [owner] = await call(bus, DBUS, '/org/freedesktop/DBus', DBUS,
+                'GetNameOwner', new GLib.Variant('(s)', [UPOWER]));
+            return owner;
+        };
         let serviceOwner;
         try {
-            [serviceOwner] = await call(bus, DBUS, '/org/freedesktop/DBus', DBUS,
-                'GetNameOwner', new GLib.Variant('(s)', [UPOWER]));
+            serviceOwner = await readOwner();
             [root, display, [paths]] = await Promise.all([
                 properties(bus, serviceOwner, UPOWER_PATH, UPOWER).catch(() => ({})),
                 properties(bus, serviceOwner, DISPLAY, DEVICE).catch(() => ({})),
                 call(bus, serviceOwner, UPOWER_PATH, UPOWER, 'EnumerateDevices'),
             ]);
         } catch (error) {
-            return { profile: await profilePromise, uptime, issue: 'UPower ist nicht erreichbar.' };
+            return { profile: await activeProfile(bus), uptime, issue: 'UPower ist nicht erreichbar.' };
         }
 
         let battery = null;
@@ -208,18 +216,23 @@ var PowerMonitor = class PowerMonitor {
             issue = 'Die internen Akkus konnten nicht eindeutig ermittelt werden.';
         }
 
+        const profile = await activeProfile(bus);
+        const finalOwner = await readOwner().catch(() => null);
+        if (serviceOwner !== finalOwner)
+            return { profile, uptime, issue: 'UPower hat während der Akkuabfrage gewechselt.' };
         return {
-            battery, issue, uptime, profile: await profilePromise,
+            battery, issue, uptime, profile,
             onAC: root.OnBattery === false,
             percentage: display.IsPresent === true ? display.Percentage : null,
             state: display.IsPresent === true ? display.State : null,
         };
     }
 
-    async enable(battery, enabled) {
+    async enable(battery, enabled, mayWrite = () => true) {
         const { battery: current } = await this.read();
-        if (!battery.token || current?.token !== battery.token ||
-            current.serviceOwner !== battery.serviceOwner || current.path !== battery.path ||
+        if (!mayWrite())
+            throw new Error('Das Applet wurde vor der Ladeänderung entfernt.');
+        if (!sameBinding(batteryBinding(battery), current) ||
             current.owner !== battery.owner || !current.nativeSupported ||
             !equalPair(current.raw, battery.raw) || !equalPair(current.preset, battery.preset))
             throw new Error('Akku, Ladegrenzen oder UPower haben sich vor der Änderung geändert.');
@@ -247,7 +260,7 @@ var StateJournal = class StateJournal {
         const value = JSON.parse(readFile(this._path));
         if (![1, 2].includes(value.version) || typeof value.identity !== 'string' ||
             !validPair(value.baseline) || !validPair(value.applied) ||
-            (value.version === 2 && !validBinding(value.binding)) ||
+            (value.version === 2 && !readableBinding(value.binding)) ||
             (value.owner !== undefined && typeof value.owner !== 'boolean') ||
             typeof value.override !== 'boolean' ||
             (value.pending && (!validPair(value.pending.target) ||
@@ -355,6 +368,8 @@ var PowerController = class PowerController {
             return this.snapshot.issue;
         if (!battery)
             return 'Akkudaten werden gelesen.';
+        if (!battery.serial?.trim())
+            return 'Akku ohne verifizierbare Seriennummer. Cinnabat zeigt den Ladezustand nur lesend an.';
         if (this.state && !sameBinding(this.state.binding, battery))
             return 'Akku oder Systemstart stimmt mit dem Ladeprotokoll nicht überein. Siehe „Wiederherstellung“ in der Anleitung.';
         if (this.state && (!equalPair(battery.raw, this.state.applied) ||
@@ -407,10 +422,26 @@ var PowerController = class PowerController {
         }
     }
 
+    _assertOpen() {
+        if (this._closed)
+            throw new Error('Das Applet wurde entfernt. Das Ladeprotokoll bleibt zur Wiederherstellung erhalten.');
+    }
+
+    _confirmProfileTarget(action, profile, expected) {
+        if (action !== 'profile' || !profile.matchPowerSaver || !profile.enabled)
+            return;
+        const current = this.snapshot.profile;
+        if (!current || !equalPair(profileTarget(profile, current), expected))
+            throw new Error('Das Energieprofil hat sich während der Ladeänderung geändert oder ist ausgefallen. Die Profilauswahl bleibt gespeichert wie zuvor. Der aktuelle Wert steht im Ladeprotokoll.');
+    }
+
     async _write(state, pending, operation) {
+        this._assertOpen();
         this._save({ ...state, pending });
         await operation();
+        this._assertOpen();
         this._acceptSnapshot(await this._monitor.read());
+        this._assertOpen();
         const actual = this.snapshot.battery;
         if (!sameBinding(state.binding, actual) || actual.owner !== pending.owner ||
             !equalPair(actual.raw, pending.target))
@@ -424,7 +455,9 @@ var PowerController = class PowerController {
     }
 
     async _restoreNative(previous) {
+        this._assertOpen();
         this._acceptSnapshot(await this._monitor.read());
+        this._assertOpen();
         this._recoverState();
         const battery = this.snapshot.battery;
         if (!sameBinding(previous.binding, battery) || !battery.nativeSupported ||
@@ -433,7 +466,7 @@ var PowerController = class PowerController {
             throw new Error('Der Treiber meldet keinen eindeutig wiederherstellbaren UPower-Zustand.');
         await this._write(this.state, {
             target: previous.applied, owner: true, override: previous.override, release: false,
-        }, () => this._monitor.enable(battery, true));
+        }, () => this._monitor.enable(battery, true, () => !this._closed));
     }
 
     async refresh() {
@@ -514,6 +547,8 @@ var PowerController = class PowerController {
                 this._save(null);
                 return true;
             }
+            if (battery && !battery.serial?.trim())
+                throw new Error(this.issue);
             const desired = action === 'profile' ? profileTarget(requestedProfile, this.snapshot.profile) : null;
             if (!this.state && desired && battery && this.issue &&
                 (equalPair(battery.raw, desired) || (battery.owner === true && !battery.raw &&
@@ -540,22 +575,25 @@ var PowerController = class PowerController {
                         throw new Error('Die von Cinnabat aktivierte UPower-Voreinstellung stimmt nicht mehr.');
                     if (equalPair(target, FULL)) {
                         await this._write(state, { target, owner: false, override, release },
-                            () => this._monitor.enable(battery, false));
+                            () => this._monitor.enable(battery, false, () => !this._closed));
                         if (override)
                             this._wasFull = false;
+                        this._confirmProfileTarget(action, requestedProfile, target);
                         return true;
                     }
                     const previous = state;
                     state = await this._write(state, {
                         target: FULL, owner: false, override: state.override, release: false,
-                    }, () => this._monitor.enable(battery, false));
+                    }, () => this._monitor.enable(battery, false, () => !this._closed));
                     restoreNative = previous;
                     battery = this.snapshot.battery;
                 }
                 if (battery.nativeSupported && equalPair(battery.raw, FULL) &&
                     equalPair(state.baseline, FULL) && equalPair(target, battery.preset)) {
                     await this._write(state, { target, owner: true, override, release },
-                        () => this._monitor.enable(battery, true));
+                        () => this._monitor.enable(battery, true, () => !this._closed));
+                    restoreNative = null;
+                    this._confirmProfileTarget(action, requestedProfile, target);
                     return true;
                 }
                 if (!this._toolsAvailable)
@@ -567,10 +605,12 @@ var PowerController = class PowerController {
             }
             if (action === 'full')
                 this._wasFull = false;
+            restoreNative = null;
+            this._confirmProfileTarget(action, requestedProfile, target);
             return true;
         } catch (error) {
             this.error = error.message;
-            if (restoreNative) {
+            if (restoreNative && !this._closed) {
                 try {
                     await this._restoreNative(restoreNative);
                     this.error += ' Die vorherige UPower-Voreinstellung wurde wiederhergestellt.';

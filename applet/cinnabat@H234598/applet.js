@@ -127,7 +127,7 @@ class CinnabatApplet extends Applet.IconApplet {
     }
 
     async _choose(action, id = null) {
-        if (!this._controller || this._controller.busy || this._handlingSelection)
+        if (this._removed || !this._controller || this._controller.busy || this._handlingSelection)
             return;
         this._handlingSelection = true;
         this._settingsError = null;
@@ -136,17 +136,19 @@ class CinnabatApplet extends Applet.IconApplet {
                 const requested = this._profiles.profiles.find(profile => profile.id === id);
                 if (!requested)
                     return;
-                if (!await this._controller.apply(action, requested))
+                if (!await this._controller.apply(action, requested) || this._removed)
                     return;
                 try {
-                    if (id !== this._profiles.activeId)
-                        this._store.setActive(id);
+                    this._store.setActive(id, requested);
                     this._releasedWithStoreError = false;
                     this._selectionError = null;
                     this._loadProfiles(false);
                     if (this._storeError || this._profiles.activeId !== id)
                         throw new Error(this._storeError ?? 'Die gespeicherte Auswahl konnte nicht bestätigt werden.');
-                    this._controller.profile = this._activeProfile();
+                    const active = this._activeProfile();
+                    this._controller.profile = active;
+                    if (['start', 'stop', 'enabled', 'matchPowerSaver'].some(key => active[key] !== requested[key]))
+                        this._pendingReconcile = true;
                 } catch (error) {
                     this._controller.profile = null;
                     this._selectionError = `Die Grenzen von „${requested.name}“ sind wirksam. Die bisherige Profilauswahl bleibt gespeichert. ${error.message}`;
@@ -154,7 +156,7 @@ class CinnabatApplet extends Applet.IconApplet {
                 return;
             }
             const accepted = await this._controller.apply(action);
-            if (action === 'default' && accepted && !this._controller.state) {
+            if (!this._removed && action === 'default' && accepted && !this._controller.state) {
                 this._selectionError = null;
                 this._controller.profile = null;
                 try {

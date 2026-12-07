@@ -174,7 +174,8 @@ async function test() {
             },
         });
         switching.profile = controller.profile;
-        await switching.apply('profile');
+        check(!await switching.apply('profile') && switching.error.includes('Energieprofil'),
+            'A coupled profile cannot be selected when readback demands a different target');
         check(switching.snapshot.profile === 'balanced' && snapshot.battery.raw.stop === 80,
             'Post-write read can observe a PPD transition');
         await switching.refresh();
@@ -208,7 +209,7 @@ async function test() {
     }
     {
         const expected = {
-            token: 'same-device-token', serviceOwner: ':1.11', path: '/test/battery',
+            ...binding, token: 'same-device-token', serviceOwner: ':1.11',
             owner: false, nativeSupported: true, raw: full, preset,
         };
         let rejected = false;
@@ -226,13 +227,15 @@ async function test() {
         const UPOWER_PATH = '/org/freedesktop/UPower';
         const path = UPOWER_PATH + '/devices/battery_test';
         const deliveries = [];
+        let ownerChanged = false;
+        let ownerReads = 0;
         const bus = {
             call(destination, object, iface, method, parameters, replyType, flags, timeout,
                 cancellation, callback) {
                 deliveries.push([destination, object, method]);
                 let response;
                 if (method === 'GetNameOwner')
-                    response = [':1.23'];
+                    response = [ownerChanged && ++ownerReads === 2 ? ':1.24' : ':1.23'];
                 else if (method === 'EnumerateDevices')
                     response = [[path]];
                 else if (object === path)
@@ -257,11 +260,14 @@ async function test() {
             snapshot.percentage === null, 'Missing DisplayDevice preserves battery discovery');
         check(deliveries.filter(([, object]) => object === path).every(([destination]) => destination === ':1.23'),
             'Device reads bind the enumerating service instance');
+        ownerChanged = true;
+        const discarded = await PowerMonitor.prototype.read.call({ _bus: bus });
+        check(ownerReads === 2 && !discarded.battery && discarded.issue.includes('gewechselt'),
+            'A former owner can answer under its unique name but its snapshot is discarded');
     }
 
     for (const changed of [{ token: 'replacement-token' }, { serviceOwner: ':1.55' }]) {
         const { snapshot, operations, dependencies } = fixture();
-        snapshot.battery.serial = '';
         const writer = dependencies.writer;
         const controller = new PowerController(() => {}, {
             ...dependencies, writer: async (...args) => {
@@ -278,12 +284,18 @@ async function test() {
     }
     {
         const { snapshot, operations, dependencies, controller } = fixture();
-        snapshot.battery.serial = '';
-        await controller.apply('profile', selected);
-        snapshot.battery.token = 'replacement-token';
+        snapshot.battery.serial = '   ';
+        check(!await controller.apply('profile', selected) && !controller.state &&
+            controller.issue.includes('Seriennummer') && controller.snapshot.percentage === 80,
+            'A battery without a serial stays readable while the controller refuses writes');
+        dependencies.journal.save({
+            version: 2, binding: { ...binding, serial: '   ' }, identity: 'serial-checked',
+            baseline: full, applied: preset, owner: false, override: false,
+        });
+        snapshot.battery.raw = preset;
         const restarted = new PowerController(() => {}, dependencies);
-        check(!await restarted.apply('default') && operations.length === 1,
-            'A same-boot serial-less replacement cannot inherit a committed baseline');
+        check(!await restarted.apply('default') && restarted.state && operations.length === 0,
+            'Identical live values and device token cannot establish ownership without a serial');
     }
     {
         const { snapshot, operations, dependencies, controller } = fixture();
@@ -316,7 +328,48 @@ async function test() {
         check(operations.length === 1, 'Do not retry after confirming the correct thresholds');
     }
 
-    print('17 Cinnabat controller scenarios passed');
+    for (const native of [false, true]) {
+        const { snapshot, operations, dependencies } = fixture({ native });
+        let entered;
+        let finish;
+        const started = new Promise(resolve => { entered = resolve; });
+        const inFlight = new Promise(resolve => { finish = resolve; });
+        let journalChanges = 0;
+        const save = dependencies.journal.save;
+        dependencies.journal.save = value => {
+            journalChanges++;
+            save(value);
+        };
+        if (native) {
+            const enable = dependencies.monitor.enable;
+            dependencies.monitor.enable = async (...args) => {
+                entered();
+                await inFlight;
+                await enable(...args);
+            };
+        } else {
+            const write = dependencies.writer;
+            dependencies.writer = async (...args) => {
+                entered();
+                await inFlight;
+                await write(...args);
+            };
+        }
+        const controller = new PowerController(() => {}, dependencies);
+        const applying = controller.apply('profile', selected);
+        await started;
+        controller.destroy();
+        finish();
+        check(!await applying && controller.state.pending && journalChanges === 1 &&
+            operations.length === 1 && snapshot.battery.raw.stop === 80,
+            'Removal preserves the pending journal when a dispatched native or helper write finishes');
+        await controller.apply('default');
+        await controller.refresh();
+        check(journalChanges === 1 && operations.length === 1,
+            'A removed applet schedules no write or journal recovery');
+    }
+
+    print('19 Cinnabat controller scenarios passed');
 }
 
 const loop = new GLib.MainLoop(null, false);

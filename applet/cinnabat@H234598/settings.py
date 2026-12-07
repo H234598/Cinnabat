@@ -101,14 +101,28 @@ def merge_profile_intents(base, desired, latest):
     return merged
 
 
-def set_active(profile_id):
+RULE_FIELD_TYPES = {"start": int, "stop": int, "enabled": bool, "matchPowerSaver": bool}
+
+
+def set_active(profile_id, confirmed_rule=None):
     directory = config_dir()
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (directory / "profiles.lock").open("a", encoding="ascii") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         state = read_state()
-        if profile_id and not any(p["id"] == profile_id for p in state["profiles"]):
-            raise ValueError("Das ausgewählte Ladeprofil ist nicht mehr vorhanden.")
+        if profile_id:
+            profile = next((p for p in state["profiles"] if p["id"] == profile_id), None)
+            if profile is None:
+                raise ValueError("Das ausgewählte Ladeprofil ist nicht mehr vorhanden.")
+            if (not isinstance(confirmed_rule, dict)
+                    or confirmed_rule.keys() != RULE_FIELD_TYPES.keys()
+                    or any(type(confirmed_rule[key]) is not field_type
+                           or confirmed_rule[key] != profile[key]
+                           for key, field_type in RULE_FIELD_TYPES.items())):
+                raise ValueError("Die gespeicherte Laderegel hat sich geändert oder konnte nicht bestätigt werden. "
+                                 "Wähle das Profil erneut.")
+            if state["activeId"] == profile_id:
+                return
         state["activeId"] = profile_id or None
         # Reuse the already-held lock and replace atomically so concurrent
         # settings writes cannot leave a partial JSON document.
@@ -406,8 +420,13 @@ class SettingsWindow(Gtk.Window):
 
 
 def main(argv):
-    if len(argv) == 3 and argv[1] == "--set-active":
-        set_active(argv[2])
+    if len(argv) > 1 and argv[1] == "--set-active":
+        if len(argv) == 3 and not argv[2]:
+            set_active(None)
+        elif len(argv) == 4 and argv[2]:
+            set_active(argv[2], json.loads(argv[3]))
+        else:
+            raise ValueError("Die Profilauswahl erfordert eine bestätigte Laderegel.")
         return 0
     window = SettingsWindow()
     window.connect("destroy", Gtk.main_quit)

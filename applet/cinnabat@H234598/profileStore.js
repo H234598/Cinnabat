@@ -55,11 +55,15 @@ var ProfileStore = class ProfileStore {
         }
     }
 
-    setActive(idOrNull) {
-        const state = this.load();
-        if (idOrNull !== null && !state.profiles.some(p => p.id === idOrNull))
-            throw new Error('Unbekanntes Ladeprofil: ' + idOrNull);
-        const proc = this._Gio.Subprocess.new(['python3', this._script, '--set-active', idOrNull === null ? '' : idOrNull],
+    setActive(idOrNull, confirmedProfile) {
+        const argv = ['python3', this._script, '--set-active', idOrNull ?? ''];
+        if (idOrNull !== null) {
+            if (!confirmedProfile || confirmedProfile.id !== idOrNull)
+                throw new Error('Die bestätigte Laderegel fehlt für das ausgewählte Profil.');
+            const { start, stop, enabled, matchPowerSaver } = confirmedProfile;
+            argv.push(JSON.stringify({ start, stop, enabled, matchPowerSaver }));
+        }
+        const proc = this._Gio.Subprocess.new(argv,
             this._Gio.SubprocessFlags.STDOUT_PIPE | this._Gio.SubprocessFlags.STDERR_PIPE);
         const [, stdout, stderr] = proc.communicate_utf8(null, null);
         if (!proc.get_successful())

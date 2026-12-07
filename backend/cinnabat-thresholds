@@ -169,10 +169,13 @@ def verify_upower_target(name, directory, expected_owner=None, expected_token=No
         battery = batteries[0]
         if battery.get("NativePath", "").rsplit("/", 1)[-1] != name:
             raise ThresholdError("The UPower battery changed before the write.")
+        serial = battery.get("Serial")
+        if not isinstance(serial, str) or not serial.strip():
+            raise ThresholdError("The internal battery has no verifiable serial number.")
         if battery.get("ChargeThresholdEnabled") is not False:
             raise ThresholdError("UPower controls the battery or its ownership could not be verified.")
         boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
-        device = [name, battery.get("Vendor", ""), battery.get("Model", ""), battery.get("Serial", ""),
+        device = [name, battery.get("Vendor", ""), battery.get("Model", ""), serial,
                   boot_id, str(os.fstat(directory).st_ino)]
         encoded = json.dumps(device, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         token = hashlib.sha256(encoded).hexdigest()

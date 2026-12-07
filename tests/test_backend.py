@@ -1,9 +1,11 @@
 import importlib.machinery
 import importlib.util
 from pathlib import Path
+import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 path = Path(__file__).resolve().parents[1] / "backend" / "cinnabat-thresholds"
@@ -107,6 +109,31 @@ class TransactionTests(unittest.TestCase):
                 with self.subTest(args=args), self.assertRaises(thresholds.ThresholdError):
                     thresholds.main(args)
             writer.assert_not_called()
+
+    def test_reject_battery_without_verifiable_serial(self):
+        for serial in ("", "  ", None, 123):
+            battery = {
+                "Type": 2, "PowerSupply": True, "IsPresent": True, "IsRechargeable": True,
+                "NativePath": "BAT1", "Serial": serial, "ChargeThresholdEnabled": False,
+            }
+            bus = Mock()
+            bus.call_sync.side_effect = [
+                Mock(unpack=lambda: (":1.2",)),
+                Mock(unpack=lambda: (["/org/freedesktop/UPower/devices/battery_BAT1"],)),
+                Mock(unpack=lambda: (battery,)),
+            ]
+            repository = SimpleNamespace(
+                Gio=SimpleNamespace(
+                    bus_get_sync=lambda *_: bus, BusType=SimpleNamespace(SYSTEM=0),
+                    DBusCallFlags=SimpleNamespace(NO_AUTO_START=1),
+                ),
+                GLib=SimpleNamespace(Variant=lambda signature, values: values),
+            )
+            gi = SimpleNamespace(repository=repository)
+            with self.subTest(serial=serial), patch.dict(sys.modules, {"gi": gi, "gi.repository": repository}):
+                with self.assertRaisesRegex(thresholds.ThresholdError, "no verifiable serial"):
+                    thresholds.verify_upower_target("BAT1", None, ":1.2")
+                self.assertEqual(bus.call_sync.call_count, 3)
 
     def test_sysfs_attribute_rejects_symlink_before_reading(self):
         with tempfile.TemporaryDirectory() as work:

@@ -45,6 +45,7 @@ Use Cinnabat as the sole charge-limit manager for the battery. The menu marks th
 - Cinnabat uses the current Power Profiles D-Bus service or its legacy name. It can coexist with TuneD through `tuned-ppd` and with `power-profiles-daemon`.
 - On compatible devices with both threshold registers and an inactive UPower preset, Cinnabat can apply the exact UPower preset without the helper when the observed starting thresholds are 0/100. Cinnabat verifies the registers and corresponding UPower state. If UPower was already managing the thresholds outside Cinnabat, the panel displays the system state.
 - An end-threshold-only driver or firmware-only threshold mode can still report battery telemetry. The applet reports when it cannot verify two writable thresholds. It does not approximate a pair by writing one threshold.
+- Batteries without a verifiable serial number remain read-only. Their telemetry and profile editing stay available.
 - If the system reports no readable UPower battery, the applet keeps profile editing available and shows the missing service or battery. If the power-profile interface is unavailable, independent profiles can still be applied on supported batteries. A coupled profile holds the last confirmed settings while the power profile is unknown.
 
 See the [UPower device interface](https://upower.freedesktop.org/docs/Device.html) and the [Linux power-supply ABI](https://www.kernel.org/doc/Documentation/ABI/testing/sysfs-class-power).
@@ -53,7 +54,9 @@ See the [UPower device interface](https://upower.freedesktop.org/docs/Device.htm
 
 Start with **System Default**. Cinnabat restores an earlier pair when the battery identity and live thresholds agree with the recorded state. If an interrupted change leaves an ambiguous threshold pair or the battery identity cannot be verified after reboot, Cinnabat reports the conflict and leaves the observed values in place. A journal without a confirmed device identity also requires manual recovery.
 
-Remove Cinnabat from the Cinnamon panel before manually restoring the thresholds, so its polling and automatic rules stop. If the optional helper is installed, an administrator can use its read-only inspection command with the actual Linux battery name. It reports the current UPower instance, a device token, and the two live thresholds. Keep the saved threshold journal at `${XDG_CONFIG_HOME:-$HOME/.config}/cinnabat/threshold-state.json` available when determining which values to restore.
+Remove every Cinnabat instance from the Cinnamon panel and restart the computer before manually restoring thresholds or moving the journal. Removal stops polling and new operations. The restart also ends requests that had already reached the privileged helper or UPower. Keep the applet removed during recovery and inspect the live values after restarting, since firmware or system services may have reset them.
+
+If the optional helper is installed, an administrator can use its read-only inspection command with the actual Linux battery name. It reports the current UPower instance, a device token, and the two live thresholds. Keep the saved threshold journal at `${XDG_CONFIG_HOME:-$HOME/.config}/cinnabat/threshold-state.json` available when determining which values to restore.
 
 ```sh
 /usr/local/libexec/cinnabat-thresholds --inspect "${battery:?Set the Linux battery name}"

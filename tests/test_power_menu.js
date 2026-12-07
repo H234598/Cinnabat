@@ -19,8 +19,9 @@ vm.runInNewContext(`${source}\nthis.choose = CinnabatApplet.prototype._choose;`,
 
 async function test() {
     const performed = [];
-    let saveAttempts = 0;
+    const saved = [];
     let accepted = true;
+    let failSave = false;
     const profile = { id: 'existing', name: 'Existing' };
     const other = { id: 'other', name: 'Other' };
     const applet = {
@@ -35,9 +36,10 @@ async function test() {
         },
         _profiles: { activeId: profile.id, profiles: [profile, other] },
         _store: {
-            setActive() {
-                saveAttempts++;
-                throw new Error('test profile store unavailable');
+            setActive(id, requested) {
+                saved.push([id, requested]);
+                if (failSave)
+                    throw new Error('test profile store unavailable');
             },
         },
         _activeProfile: () => profile,
@@ -48,30 +50,40 @@ async function test() {
 
     await sandbox.choose.call(applet, 'profile', profile.id);
     assert.deepEqual(performed, [['profile', 'existing']]);
-    assert.equal(saveAttempts, 0, 'Reselecting the existing profile cancels the override without rewriting the store');
+    assert.deepEqual(saved, [[profile.id, profile]],
+        'Reselecting the existing profile validates the confirmed rule under the store lock');
 
+    failSave = true;
     applet._controller.state = { override: true };
     await sandbox.choose.call(applet, 'default');
     assert.deepEqual(performed.at(-1), ['default', null]);
     assert.equal(applet._controller.state, null);
-    assert.equal(saveAttempts, 1, 'Default calls the hardware path before writing the store');
+    assert.deepEqual(saved.at(-1), [null, undefined], 'Default calls the hardware path before writing the store');
     assert.match(applet._storeError, /Ladesteuerung zurückgegeben/);
     assert.equal(applet._releasedWithStoreError, true);
 
     accepted = false;
     await sandbox.choose.call(applet, 'profile', other.id);
     assert.deepEqual(performed.at(-1), ['profile', 'other']);
-    assert.equal(saveAttempts, 1, 'A failed application leaves the previous selection unchanged');
+    assert.equal(saved.length, 2, 'A failed application leaves the previous selection unchanged');
     assert.equal(applet._profiles.activeId, profile.id);
 
     accepted = true;
     await sandbox.choose.call(applet, 'profile', other.id);
-    assert.equal(saveAttempts, 2, 'A verified application attempts to save the profile selection');
+    assert.deepEqual(saved.at(-1), [other.id, other],
+        'A verified application saves the profile selection together with the confirmed rule');
     assert.equal(applet._profiles.activeId, profile.id);
     assert.match(applet._selectionError, /„Other“ sind wirksam/);
     assert.equal(applet._controller.profile, null, 'Suppress automatic profile rules until the discrepancy is resolved');
 
-    console.log('4 Cinnabat menu scenarios passed');
+    applet._controller.apply = async () => {
+        applet._removed = true;
+        return true;
+    };
+    await sandbox.choose.call(applet, 'profile', other.id);
+    assert.equal(saved.length, 3, 'A removed applet does not persist an in-flight selection');
+
+    console.log('5 Cinnabat menu scenarios passed');
 }
 
 test().catch(error => {
